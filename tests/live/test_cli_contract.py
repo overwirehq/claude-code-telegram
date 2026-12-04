@@ -266,15 +266,26 @@ async def test_turn_limit_ends_with_error_max_turns_and_no_result_text(
 ) -> None:
     """Fake scenario ``max_turns_mid_task``: subtype error_max_turns, no
     ``result`` text."""
+    # The prompt needs three sequential tool rounds; the limit allows one.
+    # (The first version asked for Glob then Read under a system prompt that
+    # says "use one tool once", and the model just answered -- a success that
+    # said nothing about the turn limit.)
     run = await run_cli(
         monkeypatch,
-        "Use the Glob tool to list *.py files, then use the Read tool on each "
-        "one, then summarise them.",
+        "Use the Bash tool three times, in three separate steps, waiting for "
+        "each result before the next: first run `echo one`, then `echo two`, "
+        "then `echo three`. Then reply DONE.",
         project_dir,
         max_turns=1,
     )
+    run.require("Bash")
     result = run.result
-    assert result["subtype"] == "error_max_turns"
+    detail = {
+        k: result.get(k)
+        for k in ("subtype", "num_turns", "stop_reason", "terminal_reason", "result")
+    }
+    detail["bash_calls"] = len(run.tool_uses("Bash"))
+    assert result["subtype"] == "error_max_turns", detail
     assert not result.get("result")
 
 
