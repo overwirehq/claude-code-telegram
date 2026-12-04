@@ -1,6 +1,6 @@
 [project]
 name = "claude-code-telegram"
-version = "1.8.0"
+version = "1.9.0"
 description = "Telegram bot for remote Claude Code access with comprehensive configuration management"
 readme = "README.md"
 license = "MIT"
