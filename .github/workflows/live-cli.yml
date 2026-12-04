@@ -1,0 +1,96 @@
+name: Live CLI
+
+# Runs tests/live against the real Claude Code CLI bundled with
+# claude-agent-sdk: the contract tests that keep tests/harness/fake_cli.py
+# honest, and the end-to-end checks of the bot's permission boundary (#234).
+#
+# It spends real tokens (a few cents a run on haiku), so it does not run on
+# every pull request. It runs nightly, by hand, and on pushes to main that
+# change the SDK pin or the integration code -- the moments a CLI behaviour
+# change would otherwise slip through, as the 2.1.49 -> 2.1.277 jump in #229
+# could have.
+#
+# Credentials: ANTHROPIC_API_KEY if set, otherwise CLAUDE_CODE_OAUTH_TOKEN
+# (the secret the review workflow already uses). With neither, the job
+# reports that it skipped instead of failing.
+#
+# Only trusted code runs here: no pull_request trigger, so secrets never
+# reach a fork's code.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Model for the live run"
+        required: false
+        default: "haiku"
+  push:
+    branches: [main]
+    paths:
+      - "poetry.lock"
+      - "src/claude/**"
+      - "tests/harness/**"
+      - "tests/live/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-cli
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HAS_CREDENTIALS: ${{ secrets.ANTHROPIC_API_KEY != '' || secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+
+    steps:
+      - name: Report missing credentials
+        if: env.HAS_CREDENTIALS != 'true'
+        run: |
+          echo "::notice::Live CLI tests skipped: set ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN as a repository secret."
+
+      - name: Checkout code
+        if: env.HAS_CREDENTIALS == 'true'
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.11
+        if: env.HAS_CREDENTIALS == 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install Poetry
+        if: env.HAS_CREDENTIALS == 'true'
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Cache dependencies
+        if: env.HAS_CREDENTIALS == 'true'
+        uses: actions/cache@v5
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-3.11-${{ hashFiles('**/poetry.lock') }}
+
+      - name: Install dependencies
+        if: env.HAS_CREDENTIALS == 'true'
+        run: poetry install --no-interaction
+
+      - name: Live CLI tests
+        if: env.HAS_CREDENTIALS == 'true'
+        env:
+          CLAUDE_LIVE_TESTS: "1"
+          CLAUDE_LIVE_MODEL: ${{ inputs.model || 'haiku' }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          # An empty variable is not the same as an unset one to the CLI.
+          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+          poetry run pytest tests/live --no-cov -rA

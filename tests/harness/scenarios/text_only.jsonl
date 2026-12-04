@@ -1,0 +1,6 @@
+// A plain question with a text answer and no tool calls.
+// Wire format of `claude --output-format stream-json`. Hand-written; refresh with
+// `python -m tests.harness.recorder text_only "What is 2 + 2? Reply with just the number."`.
+{"type": "system", "subtype": "init", "cwd": "/fake", "tools": ["Bash", "Read", "Write", "Edit"], "model": "claude-fake", "permissionMode": "default"}
+{"type": "assistant", "message": {"id": "msg_01", "content": [{"type": "text", "text": "4"}], "stop_reason": "end_turn"}}
+{"type": "result", "subtype": "success", "result": "4", "num_turns": 1, "total_cost_usd": 0.0021, "stop_reason": "end_turn"}

@@ -22,7 +22,14 @@ poetry run pytest tests/unit/test_config.py -k test_name -v
 
 # Type checking only
 poetry run mypy src
+
+make test-boundary    # SDK-boundary replay tests (fake CLI, no credentials)
+make test-live        # Real Claude Code CLI; needs credentials, costs tokens
 ```
+
+### Testing the SDK boundary
+
+Changes to `src/claude/sdk_integration.py` need a test in `tests/boundary/`, not only a mocked unit test. Those tests run the real `ClaudeSDKClient` over `tests/harness/fake_cli.py`, which stands in for the CLI subprocess: assert on `fake_cli.last.argv` / `allowed_rules` / `settings` for what the CLI receives, and on `fake_cli.last.decisions` for whether each tool call was pre-approved, asked through `can_use_tool`, or denied. A test marked `xfail(strict=True)` pins an open bug; delete the marker in the PR that fixes it. The fake's permission emulation is checked against the real CLI by `tests/live/test_cli_contract.py` (nightly, `.github/workflows/live-cli.yml`).
 
 ## Architecture
 

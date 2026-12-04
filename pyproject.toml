@@ -84,6 +84,9 @@ testpaths = ["tests"]
 python_files = "test_*.py"
 addopts = "-v --cov=src --cov-report=html --cov-report=term-missing"
 asyncio_mode = "auto"
+markers = [
+    "live: drives the real Claude Code CLI; skipped unless CLAUDE_LIVE_TESTS=1",
+]
 
 [tool.mypy]
 python_version = "3.11"
