@@ -218,6 +218,26 @@ class TestClaudeSDKManager:
 
         assert response.content == "Extracted from messages"
 
+    @pytest.mark.parametrize("empty_result", ["", "  \n"])
+    async def test_execute_command_falls_back_when_result_is_empty(
+        self, sdk_manager, empty_result
+    ):
+        """Empty provider results must not hide AssistantMessage text (#171)."""
+        mock_factory = _mock_client_factory(
+            _make_assistant_message("OpenRouter response"),
+            _make_result_message(result=empty_result),
+        )
+
+        with patch(
+            "src.claude.sdk_integration.ClaudeSDKClient", side_effect=mock_factory
+        ):
+            response = await sdk_manager.execute_command(
+                prompt="Test prompt",
+                working_directory=Path("/test"),
+            )
+
+        assert response.content == "OpenRouter response"
+
     async def test_execute_command_with_streaming(self, sdk_manager):
         """Test command execution with streaming callback."""
         stream_updates = []
@@ -369,6 +389,44 @@ class TestClaudeSDKManager:
 
         assert len(captured_options) == 1
         assert captured_options[0].max_budget_usd == config.claude_max_cost_per_request
+
+    async def test_execute_command_passes_effort_override(self, sdk_manager):
+        """A conversation effort override reaches ClaudeAgentOptions."""
+        captured_options = []
+        mock_factory = _mock_client_factory(
+            _make_assistant_message("Test response"),
+            _make_result_message(),
+            capture_options=captured_options,
+        )
+
+        with patch(
+            "src.claude.sdk_integration.ClaudeSDKClient", side_effect=mock_factory
+        ):
+            await sdk_manager.execute_command(
+                prompt="Test prompt",
+                working_directory=Path("/test"),
+                effort="xhigh",
+            )
+
+        assert captured_options[0].effort == "xhigh"
+
+    async def test_execute_command_leaves_effort_unset_by_default(self, sdk_manager):
+        """Existing callers retain the SDK default when no override is set."""
+        captured_options = []
+        mock_factory = _mock_client_factory(
+            _make_assistant_message("Test response"),
+            _make_result_message(),
+            capture_options=captured_options,
+        )
+
+        with patch(
+            "src.claude.sdk_integration.ClaudeSDKClient", side_effect=mock_factory
+        ):
+            await sdk_manager.execute_command(
+                prompt="Test prompt", working_directory=Path("/test")
+            )
+
+        assert captured_options[0].effort is None
 
     async def test_execute_command_no_resume_for_new_session(self, sdk_manager):
         """Test that resume is not set for new sessions."""
@@ -1483,6 +1541,43 @@ class TestGuardedToolsNotPreApproved:
         options = await self._capture(manager, tmp_path)
 
         assert options.allowed_tools == ["Grep"]
+
+    @pytest.mark.parametrize(
+        "rule",
+        ["Bash(git:*)", "Bash(mkdir:*)", "Read(//etc/**)", "Write(*)", "Edit(src/**)"],
+    )
+    async def test_scoped_rules_for_guarded_tools_are_stripped(self, tmp_path, rule):
+        """A scoped rule pre-approves the calls it matches, skipping the
+        boundary check exactly like a bare tool name would."""
+        manager = ClaudeSDKManager(
+            self._config(tmp_path, claude_allowed_tools=[rule, "Grep", "Grep(foo)"]),
+            security_validator=self._validator(tmp_path),
+        )
+        options = await self._capture(manager, tmp_path)
+
+        assert options.allowed_tools == ["Grep", "Grep(foo)"]
+
+    async def test_scoped_rules_for_approval_gated_tools_are_stripped(self, tmp_path):
+        """The approval prompt has the same bypass for a scoped rule."""
+        manager = ClaudeSDKManager(
+            self._config(
+                tmp_path,
+                claude_allowed_tools=["WebFetch(domain:example.com)", "Grep"],
+                interactive_tool_approval=True,
+                interactive_tool_approval_tools=["WebFetch"],
+            )
+        )
+        options = await self._capture(manager, tmp_path)
+
+        assert options.allowed_tools == ["Grep"]
+
+    async def test_scoped_rules_kept_without_security_validator(self, tmp_path):
+        manager = ClaudeSDKManager(
+            self._config(tmp_path, claude_allowed_tools=["Bash(git:*)", "Grep"])
+        )
+        options = await self._capture(manager, tmp_path)
+
+        assert options.allowed_tools == ["Bash(git:*)", "Grep"]
 
     async def test_config_allowed_tools_not_mutated(self, tmp_path):
         """Filtering builds a new list; the Settings value is left intact."""

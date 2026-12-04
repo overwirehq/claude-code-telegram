@@ -1,6 +1,6 @@
 """Commands registered in both agentic and classic mode.
 
-``/restart`` and ``/sync_threads`` are not classic-mode features: the agentic
+``/restart``, ``/sync_threads`` and ``/effort`` are not classic-mode features: the agentic
 orchestrator registers them too.  They live here, outside
 ``src/bot/handlers/``, so that agentic mode does not import from the classic
 handlers package.
@@ -8,14 +8,17 @@ handlers package.
 
 import os
 import signal
+from typing import cast
 
 import structlog
+from claude_agent_sdk import EffortLevel
 from telegram import Update
 from telegram.ext import ContextTypes
 
 from ..config.settings import Settings
 from ..projects import PrivateTopicsUnavailableError, load_project_registry
 from ..security.audit import AuditLogger
+from .utils.effort import EFFORT_LEVELS, get_effort, set_effort
 from .utils.html_format import escape_html
 
 logger = structlog.get_logger()
@@ -153,3 +156,49 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # SIGTERM triggers the existing graceful-shutdown handler in main.py;
     # systemd Restart=always will bring the process back up.
     os.kill(os.getpid(), signal.SIGTERM)
+
+
+async def effort_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show or set the SDK effort override for the current conversation."""
+    args = list(context.args or [])
+    current = get_effort(context)
+
+    if not args:
+        value = current or "SDK default"
+        await update.message.reply_text(
+            f"⚙️ <b>Claude Effort</b>: <code>{value}</code>\n\n"
+            "Usage: <code>/effort low|medium|high|xhigh|max|default</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    requested = args[0].lower()
+    valid_values = (*EFFORT_LEVELS, "default")
+    if len(args) != 1 or requested not in valid_values:
+        await update.message.reply_text(
+            "❌ <b>Invalid effort level</b>\n\n"
+            "Usage: <code>/effort low|medium|high|xhigh|max|default</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if requested == "default":
+        set_effort(context, None)
+        display = "SDK default"
+    else:
+        set_effort(context, cast(EffortLevel, requested))
+        display = requested
+
+    await update.message.reply_text(
+        f"✅ Claude effort set to <code>{display}</code> for this conversation.",
+        parse_mode="HTML",
+    )
+
+    audit_logger: AuditLogger = context.bot_data.get("audit_logger")
+    if audit_logger:
+        await audit_logger.log_command(
+            user_id=update.effective_user.id,
+            command="effort",
+            args=args,
+            success=True,
+        )
