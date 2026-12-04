@@ -218,10 +218,6 @@ async def test_disable_tool_validation_is_fully_permissive(
     assert state.decision_for("Bash").outcome == "sandbox_auto"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#244: scoped allow rules for guarded tools are passed to the CLI",
-)
 async def test_no_allow_rule_for_a_guarded_tool_reaches_the_cli(
     fake_cli: FakeCLI, project_dir: Path
 ) -> None:
@@ -239,10 +235,6 @@ async def test_no_allow_rule_for_a_guarded_tool_reaches_the_cli(
     assert leaked == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#244: Write(*) pre-approves writes outside APPROVED_DIRECTORY",
-)
 async def test_scoped_rule_cannot_skip_the_file_boundary(
     fake_cli: FakeCLI, project_dir: Path
 ) -> None:
@@ -431,10 +423,6 @@ async def test_turn_limit_mid_task_is_not_reported_as_success(
     assert response.content == TASK_STOPPED_MSG.format(tools_summary="Glob, Grep")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#240: an empty ResultMessage.result hides the assistant's answer",
-)
 async def test_empty_provider_result_falls_back_to_assistant_text(
     fake_cli: FakeCLI, project_dir: Path
 ) -> None:
