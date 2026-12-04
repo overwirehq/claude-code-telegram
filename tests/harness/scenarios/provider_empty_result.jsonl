@@ -1,0 +1,5 @@
+// OpenRouter and other Anthropic-compatible providers: the answer arrives in the
+// AssistantMessage but ResultMessage.result is an empty string (#240).
+{"type": "system", "subtype": "init", "cwd": "/fake", "tools": ["Bash", "Read", "Write", "Edit"], "model": "claude-fake", "permissionMode": "default"}
+{"type": "assistant", "message": {"id": "msg_01", "content": [{"type": "text", "text": "The answer is in the assistant message."}], "stop_reason": "end_turn"}}
+{"type": "result", "subtype": "success", "result": "", "num_turns": 1}

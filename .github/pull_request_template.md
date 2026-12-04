@@ -15,7 +15,7 @@ Closes #
 
 ## How it was tested
 
-<!-- Automated tests are required for behaviour changes. Say what you ran against a real Telegram bot and Claude session by hand, because the test suite cannot exercise the SDK or Telegram end to end. -->
+<!-- Automated tests are required for behaviour changes; a change to the Claude integration needs a test in tests/boundary. Say what you ran against a real Telegram bot by hand, because the test suite cannot exercise Telegram end to end. -->
 
 - [ ] Tests added or updated
 - [ ] `make test` and `make lint` pass locally

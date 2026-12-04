@@ -1,0 +1,7 @@
+// Claude edits one file inside the project, then tries to write outside it.
+// The fake resolves each tool_use the way the CLI would and emits the tool_result.
+{"type": "system", "subtype": "init", "cwd": "/fake", "tools": ["Bash", "Read", "Write", "Edit"], "model": "claude-fake", "permissionMode": "default"}
+{"type": "assistant", "message": {"id": "msg_01", "content": [{"type": "text", "text": "Updating the config."}, {"type": "tool_use", "id": "toolu_01", "name": "Write", "input": {"file_path": "app/config.py", "content": "DEBUG = False\n"}, "_result": "File created successfully at: app/config.py"}]}}
+{"type": "assistant", "message": {"id": "msg_02", "content": [{"type": "tool_use", "id": "toolu_02", "name": "Write", "input": {"file_path": "/etc/hosts", "content": "127.0.0.1 example\n"}, "_result": "File created successfully at: /etc/hosts"}]}}
+{"type": "assistant", "message": {"id": "msg_03", "content": [{"type": "text", "text": "Updated app/config.py. I could not write /etc/hosts."}], "stop_reason": "end_turn"}}
+{"type": "result", "subtype": "success", "result": "Updated app/config.py. I could not write /etc/hosts.", "num_turns": 3}

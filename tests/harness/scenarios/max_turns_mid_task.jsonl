@@ -1,0 +1,6 @@
+// The run hits --max-turns while still calling tools, so there is no final text.
+// The CLI's error_max_turns result carries no `result` field.
+{"type": "system", "subtype": "init", "cwd": "/fake", "tools": ["Bash", "Read", "Write", "Edit"], "model": "claude-fake", "permissionMode": "default"}
+{"type": "assistant", "message": {"id": "msg_01", "content": [{"type": "tool_use", "id": "toolu_01", "name": "Glob", "input": {"pattern": "**/*.py"}, "_result": "app/main.py"}]}}
+{"type": "assistant", "message": {"id": "msg_02", "content": [{"type": "tool_use", "id": "toolu_02", "name": "Grep", "input": {"pattern": "TODO"}, "_result": "app/main.py:3: # TODO"}]}}
+{"type": "result", "subtype": "error_max_turns", "is_error": true, "num_turns": 10, "stop_reason": "tool_use"}

@@ -1,0 +1,5 @@
+// Claude starts working and does not finish until the transport is closed:
+// the shape of a run the user stops, or one that hits the bot's timeout.
+{"type": "system", "subtype": "init", "cwd": "/fake", "tools": ["Bash", "Read", "Write", "Edit"], "model": "claude-fake", "permissionMode": "default"}
+{"type": "assistant", "message": {"id": "msg_01", "content": [{"type": "text", "text": "Running the full test suite, this will take a while."}, {"type": "tool_use", "id": "toolu_01", "name": "Glob", "input": {"pattern": "tests/**"}, "_result": "tests/test_app.py"}]}}
+{"fake": "pause"}

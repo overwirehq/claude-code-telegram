@@ -1,0 +1,9 @@
+// Partial text deltas (only emitted when the SDK passes --include-partial-messages),
+// a tool call, then the final answer.
+{"type": "system", "subtype": "init", "cwd": "/fake", "tools": ["Bash", "Read", "Write", "Edit"], "model": "claude-fake", "permissionMode": "default"}
+{"fake": "stream_text", "text": "Let me "}
+{"fake": "stream_text", "text": "look."}
+{"type": "assistant", "message": {"id": "msg_01", "content": [{"type": "text", "text": "Let me look."}, {"type": "tool_use", "id": "toolu_01", "name": "Read", "input": {"file_path": "app/main.py"}, "_result": "print('hi')"}]}}
+{"fake": "stream_text", "text": "It prints hi."}
+{"type": "assistant", "message": {"id": "msg_02", "content": [{"type": "text", "text": "It prints hi."}], "stop_reason": "end_turn"}}
+{"type": "result", "subtype": "success", "result": "It prints hi.", "num_turns": 2}

@@ -1,4 +1,4 @@
-.PHONY: install dev test lint format clean help run run-watch run-remote remote-attach remote-stop \
+.PHONY: install dev test test-boundary test-live lint format clean help run run-watch run-remote remote-attach remote-stop \
        bump-patch bump-minor bump-major release version
 
 # Default target
@@ -7,6 +7,8 @@ help:
 	@echo "  install       - Install production dependencies"
 	@echo "  dev           - Install development dependencies"
 	@echo "  test          - Run tests"
+	@echo "  test-boundary - Run the SDK-boundary replay tests (fake CLI)"
+	@echo "  test-live     - Run the live CLI tests (needs credentials, costs tokens)"
 	@echo "  lint          - Run linting checks"
 	@echo "  format        - Format code"
 	@echo "  clean         - Clean up generated files"
@@ -30,6 +32,13 @@ dev:
 
 test:
 	poetry run pytest
+
+test-boundary:
+	poetry run pytest tests/boundary --no-cov
+
+# Real Claude Code CLI; needs ANTHROPIC_API_KEY or a CLI login.
+test-live:
+	CLAUDE_LIVE_TESTS=1 poetry run pytest tests/live --no-cov
 
 lint:
 	poetry run black --check src tests

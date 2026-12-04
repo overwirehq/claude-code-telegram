@@ -73,6 +73,8 @@ make help          # Show all available commands
 make install       # Install production dependencies only
 make dev           # Install all dependencies including dev tools
 make test          # Run full test suite with coverage
+make test-boundary # SDK-boundary replay tests only (fake CLI, no credentials)
+make test-live     # Live tests against the real Claude Code CLI (costs tokens)
 make lint          # Run all code quality checks
 make format        # Auto-format all code
 make clean         # Clean up generated files
@@ -144,8 +146,9 @@ tests/
 │   ├── test_claude/  # Claude integration tests
 │   ├── test_security/ # Security framework tests
 │   └── test_storage/ # Storage layer tests
-├── integration/      # Integration tests (🚧 TODO)
-├── fixtures/         # Test data and fixtures (🚧 TODO)
+├── harness/          # Fake Claude Code CLI, scenarios and recorder
+├── boundary/         # Bot <-> CLI replay tests (run in CI)
+├── live/             # Real-CLI tests, opt-in (CLAUDE_LIVE_TESTS=1)
 └── conftest.py      # Pytest configuration
 ```
 
@@ -216,7 +219,12 @@ def some_function():
 
 - **Unit tests**: Test individual functions and classes in isolation
 - **Integration tests**: Test component interactions
-- **End-to-end tests**: Test complete workflows (planned)
+- **Boundary tests** (`tests/boundary`): run the real `ClaudeSDKManager` and
+  the real SDK client against a fake CLI subprocess, so what reaches the CLI's
+  argv and what reaches `can_use_tool` is tested, not mocked. Use these for any
+  change to `src/claude/sdk_integration.py`. See `tests/harness/README.md`.
+- **Live tests** (`tests/live`): the same checks against the real bundled CLI,
+  plus contract tests that keep the fake honest. Opt-in and nightly in CI.
 
 ### Writing Tests
 
