@@ -254,10 +254,6 @@ async def test_scoped_rule_cannot_skip_the_file_boundary(
     assert not decision.permitted
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#221: a tool left out of CLAUDE_ALLOWED_TOOLS is still allowed",
-)
 async def test_unlisted_tool_is_blocked(fake_cli: FakeCLI, project_dir: Path) -> None:
     fake_cli.script(
         scripted(tool_use("WebFetch", {"url": "https://example.com"}), result())
