@@ -330,6 +330,14 @@ PLAN_APPROVED_MODE: PermissionMode = "default"
 # Cap on a plan read back from the CLI's plan file.
 _MAX_PLAN_CHARS = 100_000
 
+# Claude sometimes calls ExitPlanMode before writing its plan file, so the
+# CLI has no plan to pass on. That is bounced straight back rather than
+# asking the user to approve an empty plan.
+PLAN_MISSING_MSG = (
+    "ExitPlanMode was called without a plan: no plan text was found. Write "
+    "the full plan to the plan file first, then call ExitPlanMode again."
+)
+
 PLAN_REJECTED_MSG = (
     "The user rejected this plan. Stop here: make no changes and do not "
     "submit another plan."
@@ -387,15 +395,21 @@ async def _review_plan(
     Revise denies it with the user's feedback, which the CLI tells Claude to
     act on before calling ExitPlanMode again. Cancel, no answer, or a failed
     prompt deny it and interrupt the run: an unreviewed plan is never built.
+    A call with no plan text is sent back to Claude without asking the user.
     Runs without a callback have nobody to ask and keep the CLI's own
     behaviour (allowed).
     """
     if plan_callback is None:
         return PermissionResultAllow()
 
+    plan = _plan_text(tool_input)
+    if not plan.strip():
+        logger.info("ExitPlanMode without a plan, sent back to Claude")
+        return PermissionResultDeny(message=PLAN_MISSING_MSG)
+
     try:
         async with clock.waiting() if clock else contextlib.nullcontext():
-            decision = await plan_callback(_plan_text(tool_input))
+            decision = await plan_callback(plan)
     except Exception:
         logger.exception("Plan approval prompt failed")
         decision = None

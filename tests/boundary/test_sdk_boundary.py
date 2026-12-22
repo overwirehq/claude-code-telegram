@@ -22,6 +22,7 @@ import pytest
 from src.claude.exceptions import ClaudeMCPError, ClaudeTimeoutError
 from src.claude.sdk_integration import (
     GUARDED_TOOLS,
+    PLAN_MISSING_MSG,
     PLAN_REJECTED_MSG,
     QUESTION_NO_USER_MSG,
     QUESTION_UNANSWERED_MSG,
@@ -878,4 +879,31 @@ async def test_plan_is_read_from_the_plans_directory_only(
         plan_callback=_verdict(PlanDecision("revise", "again"), seen),
     )
 
-    assert seen == ["plan from file", ""]
+    # The file outside the plans directory is ignored, leaving no plan, so
+    # that call is bounced back without reaching the user.
+    assert seen == ["plan from file"]
+    second = fake_cli.last.decisions[-1]
+    assert second.denied and second.message == PLAN_MISSING_MSG
+
+
+@pytest.mark.parametrize("tool_input", [{}, {"plan": "   "}], ids=["none", "blank"])
+async def test_a_plan_without_text_goes_back_to_claude(
+    fake_cli: FakeCLI, project_dir: Path, tool_input: Dict[str, Any]
+) -> None:
+    """Claude sometimes calls ExitPlanMode before writing its plan file."""
+    seen: List[str] = []
+    fake_cli.script(
+        scripted(tool_use("ExitPlanMode", tool_input), text("ok"), result())
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve"), seen),
+    )
+
+    assert seen == []
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.denied and not decision.interrupt
+    assert decision.message == PLAN_MISSING_MSG
