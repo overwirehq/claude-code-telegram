@@ -1,4 +1,7 @@
-"""Answer Claude's ``AskUserQuestion`` calls from Telegram (roadmap item 1.1).
+"""Answer Claude's questions and review its plans from Telegram.
+
+Roadmap items 1.1 (``AskUserQuestion``) and 1.2 (plan approval through
+``ExitPlanMode``).
 
 Each question is posted as its own message with one inline button per option.
 Single-select questions resolve on the first tap; multi-select questions
@@ -12,6 +15,9 @@ Button presses (``askq:``) and typed answers bypass the sequential update
 lock (see ``StopAwareUpdateProcessor``): the run that asked is holding it.
 A typed answer is claimed when it arrives (``claim_answer``), so only one
 message per open question skips the lock; one sent right behind it queues.
+
+A plan is posted in full, followed by a prompt with "Approve" and "Cancel";
+a message sent while the prompt is open is revision feedback.
 """
 
 import asyncio
@@ -23,7 +29,8 @@ import structlog
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from .utils.html_format import escape_html
+from ..claude.sdk_integration import PlanDecision
+from .utils.html_format import escape_html, markdown_to_telegram_html
 
 logger = structlog.get_logger()
 
@@ -45,21 +52,87 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# Markdown per plan message, leaving room for HTML tags under Telegram's
+# 4096-character limit.
+_PLAN_CHUNK_CHARS = 3000
+
+
+def _plan_chunks(markdown: str, limit: int = _PLAN_CHUNK_CHARS) -> List[str]:
+    """Split a plan into message-sized Markdown chunks on line boundaries.
+
+    A code fence open at a split is closed at the end of one chunk and
+    reopened at the start of the next, so each chunk renders on its own.
+    Lines longer than ``limit`` are hard-wrapped.
+    """
+    lines: List[str] = []
+    for line in markdown.splitlines():
+        while len(line) > limit:
+            lines.append(line[:limit])
+            line = line[limit:]
+        lines.append(line)
+
+    chunks: List[str] = []
+    current: List[str] = []
+    size = 0
+    fence: Optional[str] = None  # the opening fence line while inside one
+    for line in lines:
+        if current and size + len(line) + 1 > limit:
+            if fence is not None:
+                current.append("```")
+            chunks.append("\n".join(current))
+            current = [fence] if fence is not None else []
+            size = len(fence) + 1 if fence is not None else 0
+        current.append(line)
+        size += len(line) + 1
+        if line.lstrip().startswith("```"):
+            fence = None if fence is not None else line.strip()
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+@dataclass
+class _Answer:
+    text: str
+    typed: bool = False
+
+
 @dataclass
 class _PendingQuestion:
     user_id: int
     reply_key: _ReplyKey
     labels: List[str]
     multi_select: bool
-    future: "asyncio.Future[Optional[str]]"
+    future: "asyncio.Future[Optional[_Answer]]"
     selected: Set[int] = field(default_factory=set)
+    kind: str = "question"  # or "plan"
+
+
+_PLAN_APPROVE, _PLAN_CANCEL = "✅ Approve", "❌ Cancel"
+
+# Status line for a prompt closed without an answer, by prompt kind.
+_OUTCOMES = {
+    "question": {
+        "skipped": "🤷 Left to Claude",
+        "stopped": "⏹ Stopped",
+        "timeout": "⏱ No answer in time — left to Claude",
+    },
+    "plan": {
+        "skipped": "❌ Cancelled",
+        "stopped": "⏹ Stopped",
+        "timeout": "⏱ No answer in time — plan cancelled, nothing was changed",
+    },
+}
 
 
 class QuestionPrompter:
     """Posts AskUserQuestion questions and collects the user's answers."""
 
-    def __init__(self, timeout_seconds: float) -> None:
+    def __init__(
+        self, timeout_seconds: float, plan_timeout_seconds: Optional[float] = None
+    ) -> None:
         self.timeout_seconds = timeout_seconds
+        self.plan_timeout_seconds = plan_timeout_seconds or timeout_seconds
         self._pending: Dict[str, _PendingQuestion] = {}
         self._by_reply_key: Dict[_ReplyKey, str] = {}
         # Reply key -> update_id of the message that claimed the open
@@ -109,7 +182,6 @@ class QuestionPrompter:
         reply_key: _ReplyKey,
         interrupt_event: Optional[asyncio.Event],
     ) -> Optional[str]:
-        request_id = uuid.uuid4().hex[:12]
         options = [
             option
             for option in question.get("options") or []
@@ -123,12 +195,78 @@ class QuestionPrompter:
             future=asyncio.get_running_loop().create_future(),
         )
         text = self._render(question, options, position)
+        answer, footer = await self._prompt(
+            bot, text, pending, interrupt_event, self.timeout_seconds
+        )
+        return answer.text if answer is not None else None
+
+    async def review_plan(
+        self,
+        plan: str,
+        *,
+        bot: Any,
+        user_id: int,
+        chat_id: int,
+        message_thread_id: Optional[int],
+        interrupt_event: Optional[asyncio.Event] = None,
+    ) -> Optional[PlanDecision]:
+        """Show Claude's plan and return the user's verdict.
+
+        The plan is sent in full (split across messages as needed), then a
+        prompt with Approve and Cancel. A message sent while the prompt is
+        open is revision feedback. Returns None on timeout or Stop.
+        """
+        reply_key = (chat_id, message_thread_id, user_id)
+        body = plan.strip() or "_(Claude submitted an empty plan.)_"
+        for chunk in _plan_chunks("📋 **Claude's plan**\n\n" + body):
+            await bot.send_message(
+                chat_id=chat_id,
+                text=markdown_to_telegram_html(chunk),
+                parse_mode="HTML",
+                message_thread_id=message_thread_id,
+            )
+
+        pending = _PendingQuestion(
+            user_id=user_id,
+            reply_key=reply_key,
+            labels=[_PLAN_APPROVE, _PLAN_CANCEL],
+            multi_select=False,
+            future=asyncio.get_running_loop().create_future(),
+            kind="plan",
+        )
+        text = (
+            "📋 <b>Approve this plan?</b>\n"
+            "Claude has not changed anything yet. Approve to let it carry the "
+            "plan out, or <b>send a message</b> describing what to change."
+        )
+        answer, _ = await self._prompt(
+            bot, text, pending, interrupt_event, self.plan_timeout_seconds
+        )
+        if answer is None:
+            # Timeout or Stop; a Cancel tap resolves as None too ("skip").
+            return None if pending.future.cancelled() else PlanDecision("cancel")
+        if answer.typed:
+            return PlanDecision("revise", answer.text)
+        if answer.text == _PLAN_APPROVE:
+            return PlanDecision("approve")
+        return PlanDecision("cancel")
+
+    async def _prompt(
+        self,
+        bot: Any,
+        text: str,
+        pending: _PendingQuestion,
+        interrupt_event: Optional[asyncio.Event],
+        timeout: float,
+    ) -> Tuple[Optional[_Answer], str]:
+        """Post a prompt, wait for the answer, and close the prompt."""
+        request_id = uuid.uuid4().hex[:12]
+        reply_key = pending.reply_key
 
         # Register before sending, so a tap that races the send finds it.
         self._pending[request_id] = pending
         previous = self._by_reply_key.get(reply_key)
         self._by_reply_key[reply_key] = request_id
-        message = None
         try:
             message = await bot.send_message(
                 chat_id=reply_key[0],
@@ -137,7 +275,7 @@ class QuestionPrompter:
                 reply_markup=self._keyboard(request_id, pending),
                 message_thread_id=reply_key[1],
             )
-            answer, outcome = await self._wait(pending.future, interrupt_event)
+            answer, outcome = await self._wait(pending.future, interrupt_event, timeout)
         finally:
             self._pending.pop(request_id, None)
             if self._by_reply_key.get(reply_key) == request_id:
@@ -146,23 +284,28 @@ class QuestionPrompter:
                 else:
                     self._by_reply_key.pop(reply_key, None)
 
-        if answer is not None:
-            footer = f"✅ <b>{escape_html(_clip(answer, _MAX_QUESTION_CHARS))}</b>"
+        if answer is None:
+            footer = _OUTCOMES[pending.kind][outcome]
+        elif pending.kind == "plan" and answer.typed:
+            footer = "✏️ <b>Sent back for revision:</b> " + escape_html(
+                _clip(answer.text, _MAX_QUESTION_CHARS)
+            )
         else:
-            footer = outcome
+            footer = f"✅ <b>{escape_html(_clip(answer.text, _MAX_QUESTION_CHARS))}</b>"
         try:
             await message.edit_text(
                 f"{text}\n\n{footer}", parse_mode="HTML", reply_markup=None
             )
         except Exception as exc:
-            logger.debug("Could not update question message", error=str(exc))
-        return answer
+            logger.debug("Could not update prompt message", error=str(exc))
+        return answer, footer
 
     async def _wait(
         self,
-        future: "asyncio.Future[Optional[str]]",
+        future: "asyncio.Future[Optional[_Answer]]",
         interrupt_event: Optional[asyncio.Event],
-    ) -> Tuple[Optional[str], str]:
+        timeout: float,
+    ) -> Tuple[Optional[_Answer], str]:
         """Wait for an answer; return it with a status line for the message."""
         waiters: Set["asyncio.Future[Any]"] = {future}
         interrupt_task = None
@@ -172,7 +315,7 @@ class QuestionPrompter:
         try:
             await asyncio.wait(
                 waiters,
-                timeout=self.timeout_seconds,
+                timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
@@ -181,13 +324,11 @@ class QuestionPrompter:
 
         if future.done():
             answer = future.result()
-            if answer is None:
-                return None, "🤷 Left to Claude"
-            return answer, ""
+            return answer, ("skipped" if answer is None else "")
         future.cancel()
         if interrupt_event is not None and interrupt_event.is_set():
-            return None, "⏹ Stopped"
-        return None, "⏱ No answer in time — left to Claude"
+            return None, "stopped"
+        return None, "timeout"
 
     @staticmethod
     def _render(
@@ -229,6 +370,16 @@ class QuestionPrompter:
     @staticmethod
     def _keyboard(request_id: str, pending: _PendingQuestion) -> InlineKeyboardMarkup:
         data = f"{CALLBACK_PREFIX}{request_id}:"
+        if pending.kind == "plan":
+            return InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(_PLAN_APPROVE, callback_data=f"{data}o0"),
+                        InlineKeyboardButton(_PLAN_CANCEL, callback_data=f"{data}skip"),
+                    ],
+                    [InlineKeyboardButton("✏️ Revise…", callback_data=f"{data}other")],
+                ]
+            )
         rows: List[List[InlineKeyboardButton]] = []
         for index, label in enumerate(pending.labels):
             text = _clip(label, _MAX_BUTTON_CHARS)
@@ -279,15 +430,22 @@ class QuestionPrompter:
 
         if action == "skip":
             pending.future.set_result(None)
-            await query.answer("Claude will decide.")
+            await query.answer(
+                "Plan cancelled." if pending.kind == "plan" else "Claude will decide."
+            )
         elif action == "other":
-            await query.answer("Send your answer as a message.", show_alert=True)
+            hint = (
+                "Send a message describing what to change."
+                if pending.kind == "plan"
+                else "Send your answer as a message."
+            )
+            await query.answer(hint, show_alert=True)
         elif action == "done":
             if not pending.selected:
                 await query.answer("Pick at least one option first.", show_alert=True)
                 return
             labels = [pending.labels[i] for i in sorted(pending.selected)]
-            pending.future.set_result(", ".join(labels))
+            pending.future.set_result(_Answer(", ".join(labels)))
             await query.answer()
         elif action.startswith("o") and action[1:].isdigit():
             index = int(action[1:])
@@ -295,7 +453,7 @@ class QuestionPrompter:
                 await query.answer()
                 return
             if not pending.multi_select:
-                pending.future.set_result(pending.labels[index])
+                pending.future.set_result(_Answer(pending.labels[index]))
                 await query.answer()
                 return
             pending.selected ^= {index}
@@ -379,7 +537,9 @@ class QuestionPrompter:
             return False
         assert update.message is not None and update.message.text is not None
         # Keep the user's line breaks; only bound the length.
-        pending.future.set_result(update.message.text[:_MAX_TYPED_ANSWER_CHARS])
+        pending.future.set_result(
+            _Answer(update.message.text[:_MAX_TYPED_ANSWER_CHARS], typed=True)
+        )
         # Answered: the next question (if any) is open to a new claim.
         self._claims.pop(key, None)
         return True

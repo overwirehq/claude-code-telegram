@@ -105,6 +105,8 @@ Optional interactive approval layer: when `INTERACTIVE_TOOL_APPROVAL=true`, tool
 
 `AskUserQuestion` is answered inside `can_use_tool` too (`src/bot/question_prompts.py`, roadmap 1.1): the callback returns `PermissionResultAllow(updated_input={..., "answers": {question: label}})`, multi-select labels comma-separated, so the tool is stripped from `allowed_tools` whenever the callback is wired. Agentic runs pass a `question_callback` that posts each question as an inline keyboard; a plain message sent while a question is open is taken as a typed answer. `askq:` callbacks and those typed answers bypass the sequential lock in `StopAwareUpdateProcessor`, since the run that asked holds it. Runs without a callback (webhooks, scheduler, classic mode) deny the call with a "nobody can answer, proceed" message. Time spent inside the question or approval callbacks is excluded from `CLAUDE_TIMEOUT_SECONDS` (`UserWaitClock`).
 
+Plan mode (roadmap 1.2): `/plan <task>` runs with `permission_mode="plan"`. `ExitPlanMode` is resolved in `can_use_tool` like `AskUserQuestion` (both are in `INTERACTIVE_TOOLS`, stripped from `allowed_tools` whenever the callback is wired). The plan text comes from the `plan` field the CLI injects from Claude's plan file, falling back to reading `planFilePath` only inside `~/.claude/plans/`. Approve returns `PermissionResultAllow(updated_permissions=[setMode "default", session])`; it is "default", not `acceptEdits`, so guarded tools keep going through `can_use_tool` after approval. Revise denies with the user's feedback (Claude revises and calls `ExitPlanMode` again). Cancel, timeout, Stop or a failed prompt deny with `interrupt=True`. Every agentic run gets a `plan_callback` because Claude can enter plan mode by itself; runs without one (webhooks, scheduler) keep the CLI's default and allow the call.
+
 Webhook authentication: GitHub HMAC-SHA256 signature verification, generic Bearer token for other providers, atomic deduplication via `webhook_events` table.
 
 ### Configuration
@@ -117,7 +119,7 @@ Security relaxation (trusted environments only): `DISABLE_SECURITY_PATTERNS` (de
 
 Interactive tool approval: `INTERACTIVE_TOOL_APPROVAL` (default false), `INTERACTIVE_TOOL_APPROVAL_TOOLS` (default `Bash,Write,Edit`), `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS` (default 60), `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION` (default `deny`).
 
-Claude's questions: `ASK_USER_QUESTION_TIMEOUT_SECONDS` (default 300).
+Claude's questions and plans: `ASK_USER_QUESTION_TIMEOUT_SECONDS` (default 300), `PLAN_APPROVAL_TIMEOUT_SECONDS` (default 900).
 
 Multi-project topics: `ENABLE_PROJECT_THREADS` (default false), `PROJECT_THREADS_MODE` (`private`|`group`), `PROJECT_THREADS_CHAT_ID` (required for group mode), `PROJECTS_CONFIG_PATH` (path to YAML project registry), `PROJECT_THREADS_SYNC_ACTION_INTERVAL_SECONDS` (default `1.1`, set `0` to disable pacing). See `config/projects.example.yaml`.
 
@@ -143,7 +145,7 @@ All datetimes use timezone-aware UTC: `datetime.now(UTC)` (not `datetime.utcnow(
 
 ### Agentic mode
 
-Agentic mode commands: `/start`, `/new`, `/status`, `/verbose`, `/effort`, `/repo`, `/restart`. If `ENABLE_PROJECT_THREADS=true`: `/sync_threads`. To add a new command:
+Agentic mode commands: `/start`, `/new`, `/status`, `/verbose`, `/effort`, `/plan`, `/repo`, `/restart`. If `ENABLE_PROJECT_THREADS=true`: `/sync_threads`. To add a new command:
 
 1. Add handler function in `src/bot/orchestrator.py`
 2. Register in `MessageOrchestrator._register_agentic_handlers()`

@@ -92,6 +92,22 @@ toward `CLAUDE_TIMEOUT_SECONDS`.
 ASK_USER_QUESTION_TIMEOUT_SECONDS=300
 ```
 
+#### Plan Mode
+
+`/plan <task>` runs Claude in plan mode: it explores read-only and submits a
+plan, which the bot posts in full with **Approve** and **Cancel** buttons.
+Approve lets Claude carry the plan out in the same run, with every usual
+check still applying (`APPROVED_DIRECTORY`, Bash boundary, interactive
+approval). Sending a message while the prompt is open sends the plan back
+with your feedback, and Claude revises it. Cancel, Stop or the timeout end
+the run with nothing changed. Claude can also switch to plan mode by itself
+during an ordinary message; its plan is reviewed the same way.
+
+```bash
+# Seconds to wait for a verdict on a plan before cancelling it (default: 900)
+PLAN_APPROVAL_TIMEOUT_SECONDS=900
+```
+
 #### Claude Configuration
 
 ```bash

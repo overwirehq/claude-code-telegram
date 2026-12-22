@@ -201,6 +201,10 @@ class Decision:
     # The input the SDK's can_use_tool substituted (``updatedInput``), which
     # the CLI runs the tool with -- e.g. AskUserQuestion's answers.
     updated_input: Optional[Dict[str, Any]] = None
+    # ``updatedPermissions`` on an allow (e.g. a setMode after plan approval)
+    # and ``interrupt`` on a deny, as the SDK sent them.
+    updated_permissions: Optional[List[Dict[str, Any]]] = None
+    interrupt: bool = False
 
     @property
     def asked_sdk(self) -> bool:
@@ -574,8 +578,11 @@ class FakeCLITransport(SubprocessCLITransport):
         if answer.get("behavior") == "allow":
             allowed = decision("allowed")
             allowed.updated_input = answer.get("updatedInput")
+            allowed.updated_permissions = answer.get("updatedPermissions")
             return allowed
-        return decision("denied", answer.get("message"))
+        denied = decision("denied", answer.get("message"))
+        denied.interrupt = bool(answer.get("interrupt"))
+        return denied
 
     def _inside_cwd(self, tool_input: Dict[str, Any]) -> bool:
         path = next(

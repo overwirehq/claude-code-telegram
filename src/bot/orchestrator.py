@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import structlog
+from claude_agent_sdk import PermissionMode
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -31,7 +32,7 @@ from telegram.ext import (
     filters,
 )
 
-from ..claude.sdk_integration import QuestionCallback, StreamUpdate
+from ..claude.sdk_integration import PlanCallback, QuestionCallback, StreamUpdate
 from ..config.settings import Settings
 from ..projects import PrivateTopicsUnavailableError
 from .commands import effort_command, restart_command, sync_threads
@@ -118,6 +119,7 @@ _TOOL_ICONS: Dict[str, str] = {
     "TodoRead": "\u2611\ufe0f",
     "TodoWrite": "\u2611\ufe0f",
     "AskUserQuestion": "\u2753",
+    "ExitPlanMode": "\U0001f4cb",
 }
 
 
@@ -153,7 +155,8 @@ class MessageOrchestrator:
         self._active_requests: Dict[int, ActiveRequest] = {}
         self._pending_tool_approvals: Dict[str, PendingToolApproval] = {}
         self.questions = QuestionPrompter(
-            timeout_seconds=settings.ask_user_question_timeout_seconds
+            timeout_seconds=settings.ask_user_question_timeout_seconds,
+            plan_timeout_seconds=settings.plan_approval_timeout_seconds,
         )
         self._known_commands: frozenset[str] = frozenset()
         # The update processor's sequential lock (see core.py): one regular
@@ -356,6 +359,7 @@ class MessageOrchestrator:
             ("status", self.agentic_status),
             ("verbose", self.agentic_verbose),
             ("effort", effort_command),
+            ("plan", self.agentic_plan),
             ("repo", self.agentic_repo),
             ("restart", restart_command),
         ]
@@ -507,6 +511,7 @@ class MessageOrchestrator:
                 BotCommand("status", "Show session status"),
                 BotCommand("verbose", "Set output verbosity (0/1/2)"),
                 BotCommand("effort", "Set Claude reasoning effort"),
+                BotCommand("plan", "Plan a task, then approve it"),
                 BotCommand("repo", "List repos / switch workspace"),
                 BotCommand("restart", "Restart the bot"),
             ]
@@ -1025,16 +1030,53 @@ class MessageOrchestrator:
     ) -> None:
         """Send ``update``'s text to Claude as a new prompt."""
 
-        user_id = update.effective_user.id
         # Include reply/quote context so Claude sees the fragment the user is
         # responding to, not just their new text.
         message_text = build_user_prompt(update.message)
 
+        assert update.effective_user is not None
         logger.info(
             "Agentic text message",
-            user_id=user_id,
+            user_id=update.effective_user.id,
             message_length=len(message_text),
         )
+        await self._run_agentic_prompt(update, context, message_text)
+
+    async def agentic_plan(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/plan <task>: plan read-only first, then build once approved."""
+        assert update.message is not None and update.effective_user is not None
+        task = " ".join(context.args or []).strip()
+        if not task:
+            await update.message.reply_text(
+                "Usage: <code>/plan &lt;task&gt;</code>\n\n"
+                "Claude explores the code without changing anything and "
+                "sends you a plan. Approve it to let Claude carry it out, "
+                "or reply with what to change.",
+                parse_mode="HTML",
+            )
+            return
+
+        logger.info(
+            "Agentic plan request",
+            user_id=update.effective_user.id,
+            task_length=len(task),
+        )
+        await self._run_agentic_prompt(
+            update, context, task, permission_mode="plan", audit_command="plan"
+        )
+
+    async def _run_agentic_prompt(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        message_text: str,
+        permission_mode: Optional[PermissionMode] = None,
+        audit_command: str = "text_message",
+    ) -> None:
+        """Run one prompt through Claude with progress, Stop and approvals."""
+        user_id = update.effective_user.id
 
         # Rate limit check
         rate_limiter = context.bot_data.get("rate_limiter")
@@ -1139,6 +1181,8 @@ class MessageOrchestrator:
                 question_callback=self._question_callback(
                     update, context, interrupt_event
                 ),
+                plan_callback=self._plan_callback(update, context, interrupt_event),
+                permission_mode=permission_mode,
             )
 
             # New session created successfully — clear the one-shot flag
@@ -1274,7 +1318,7 @@ class MessageOrchestrator:
         if audit_logger:
             await audit_logger.log_command(
                 user_id=user_id,
-                command="text_message",
+                command=audit_command,
                 args=[message_text[:100]],
                 success=success,
             )
@@ -1832,6 +1876,28 @@ class MessageOrchestrator:
         assert user is not None and chat is not None and message is not None
         return functools.partial(
             self.questions.ask,
+            bot=context.bot,
+            user_id=user.id,
+            chat_id=chat.id,
+            message_thread_id=message.message_thread_id,
+            interrupt_event=interrupt_event,
+        )
+
+    def _plan_callback(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        interrupt_event: Optional[asyncio.Event] = None,
+    ) -> PlanCallback:
+        """Route this run's plan approvals to the user who sent it."""
+        user, chat, message = (
+            update.effective_user,
+            update.effective_chat,
+            update.effective_message,
+        )
+        assert user is not None and chat is not None and message is not None
+        return functools.partial(
+            self.questions.review_plan,
             bot=context.bot,
             user_id=user.id,
             chat_id=chat.id,

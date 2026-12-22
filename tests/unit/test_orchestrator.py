@@ -100,7 +100,7 @@ def test_agentic_registers_7_commands(agentic_settings, deps):
     ]
     commands = [h[0][0].commands for h in cmd_handlers]
 
-    assert len(cmd_handlers) == 7
+    assert len(cmd_handlers) == 8
     assert frozenset({"start"}) in commands
     assert frozenset({"new"}) in commands
     assert frozenset({"status"}) in commands
@@ -157,11 +157,11 @@ def test_agentic_registers_text_document_photo_handlers(agentic_settings, deps):
 
 
 async def test_agentic_bot_commands(agentic_settings, deps):
-    """Agentic mode returns 7 bot commands."""
+    """Agentic mode returns 8 bot commands."""
     orchestrator = MessageOrchestrator(agentic_settings, deps)
     commands = await orchestrator.get_bot_commands()
 
-    assert len(commands) == 7
+    assert len(commands) == 8
     cmd_names = [c.command for c in commands]
     assert cmd_names == [
         "start",
@@ -169,6 +169,7 @@ async def test_agentic_bot_commands(agentic_settings, deps):
         "status",
         "verbose",
         "effort",
+        "plan",
         "repo",
         "restart",
     ]
@@ -1241,3 +1242,89 @@ async def test_agentic_text_routes_questions_and_answers(agentic_settings, deps)
 
     assert answers == {"Name?": "billing-api"}
     claude_integration.run_command.assert_awaited_once()
+
+
+def _plan_update():
+    update = MagicMock()
+    update.effective_user.id = 123
+    update.effective_chat.id = 55
+    update.effective_message.message_thread_id = None
+    update.message.message_id = 1
+    update.message.message_thread_id = None
+    update.message.chat.send_action = AsyncMock()
+    update.message.reply_text = AsyncMock(return_value=AsyncMock())
+    return update
+
+
+async def test_plan_without_a_task_shows_usage(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    update = _plan_update()
+    context = MagicMock()
+    context.args = []
+    context.bot_data = {"claude_integration": AsyncMock()}
+
+    await orchestrator.agentic_plan(update, context)
+
+    assert "Usage" in update.message.reply_text.await_args.args[0]
+    context.bot_data["claude_integration"].run_command.assert_not_called()
+
+
+async def test_plan_runs_in_plan_mode_with_a_reviewer(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    response = MagicMock()
+    response.session_id = "s"
+    response.content = "Done"
+    response.tools_used = []
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(return_value=response)
+    audit_logger = AsyncMock()
+
+    update = _plan_update()
+    context = MagicMock()
+    context.args = ["add", "a", "users", "table"]
+    context.user_data = {}
+    context.bot_data = {
+        "settings": agentic_settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": audit_logger,
+    }
+
+    await orchestrator.agentic_plan(update, context)
+
+    kwargs = claude_integration.run_command.await_args.kwargs
+    assert kwargs["prompt"] == "add a users table"
+    assert kwargs["permission_mode"] == "plan"
+    assert kwargs["plan_callback"].func == orchestrator.questions.review_plan
+    assert audit_logger.log_command.await_args.kwargs["command"] == "plan"
+
+
+async def test_ordinary_messages_can_still_review_a_plan(agentic_settings, deps):
+    """Claude may enter plan mode on its own, so every run gets a reviewer,
+    but only /plan starts in plan mode."""
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    response = MagicMock()
+    response.session_id = "s"
+    response.content = "Done"
+    response.tools_used = []
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(return_value=response)
+
+    update = _plan_update()
+    update.message.text = "add a users table"
+    context = MagicMock()
+    context.user_data = {}
+    context.bot_data = {
+        "settings": agentic_settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": None,
+    }
+
+    await orchestrator.agentic_text(update, context)
+
+    kwargs = claude_integration.run_command.await_args.kwargs
+    assert kwargs["permission_mode"] is None
+    assert kwargs["plan_callback"] is not None
