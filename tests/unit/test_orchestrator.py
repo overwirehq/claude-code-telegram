@@ -152,8 +152,8 @@ def test_agentic_registers_text_document_photo_handlers(agentic_settings, deps):
 
     # 5 message handlers (text, document, photo, voice, unknown commands passthrough)
     assert len(msg_handlers) == 5
-    # 3 callback handlers (stop: + tapv: + cd:)
-    assert len(cb_handlers) == 3
+    # 4 callback handlers (stop: + askq: + tapv: + cd:)
+    assert len(cb_handlers) == 4
 
 
 async def test_agentic_bot_commands(agentic_settings, deps):
@@ -349,7 +349,7 @@ async def test_agentic_callback_scoped_to_cd_pattern(agentic_settings, deps):
         if isinstance(call[0][0], CallbackQueryHandler)
     ]
 
-    assert len(cb_handlers) == 3
+    assert len(cb_handlers) == 4
     # Find the cd: handler by pattern
     cd_handler = [h for h in cb_handlers if h.pattern and h.pattern.match("cd:x")]
     assert len(cd_handler) == 1
@@ -1184,3 +1184,60 @@ async def test_agentic_text_does_not_say_stopped_twice(agentic_settings, deps):
     assert "No final response. Tools used: Bash, Read" in body
     assert "turn limit reached after 10 turns" in body
     assert body.count("⚠️") == 1
+
+
+async def test_agentic_text_routes_questions_and_answers(agentic_settings, deps):
+    """A run gets a question callback; a message sent while a question is
+    open answers it instead of starting another Claude run (roadmap 1.1)."""
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    claude_integration = AsyncMock()
+    answers = {}
+
+    async def run_command(**kwargs):
+        answers.update(await kwargs["question_callback"]([{"question": "Name?"}]))
+        response = MagicMock()
+        response.session_id = "s"
+        response.content = "done"
+        response.tools_used = []
+        return response
+
+    claude_integration.run_command = AsyncMock(side_effect=run_command)
+
+    def make_update(text):
+        update = MagicMock()
+        update.effective_user.id = 123
+        update.effective_chat.id = 55
+        update.effective_message.message_thread_id = None
+        update.message.text = text
+        update.message.chat.id = 55
+        update.message.message_thread_id = None
+        update.message.message_id = 1
+        update.message.chat.send_action = AsyncMock()
+        update.message.reply_text = AsyncMock(return_value=AsyncMock())
+        return update
+
+    context = MagicMock()
+    context.user_data = {}
+    context.bot.send_message = AsyncMock(return_value=AsyncMock())
+    context.bot_data = {
+        "settings": agentic_settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": None,
+    }
+
+    run = asyncio.ensure_future(
+        orchestrator.agentic_text(make_update("build it"), context)
+    )
+    for _ in range(50):
+        if context.bot.send_message.await_count:
+            break
+        await asyncio.sleep(0.01)
+    assert "Name?" in context.bot.send_message.await_args.kwargs["text"]
+
+    await orchestrator.agentic_text(make_update("billing-api"), context)
+    await asyncio.wait_for(run, 2)
+
+    assert answers == {"Name?": "billing-api"}
+    claude_integration.run_command.assert_awaited_once()

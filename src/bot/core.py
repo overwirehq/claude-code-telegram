@@ -80,7 +80,11 @@ class ClaudeCodeBot:
 
         from .update_processor import StopAwareUpdateProcessor
 
-        builder.concurrent_updates(StopAwareUpdateProcessor())
+        builder.concurrent_updates(
+            StopAwareUpdateProcessor(
+                is_priority_message=self.orchestrator.questions.is_answer
+            )
+        )
 
         # Configure connection settings
         builder.connect_timeout(30)

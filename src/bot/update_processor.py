@@ -1,12 +1,13 @@
 """Selective-concurrency update processor for PTB.
 
 Regular updates (messages, commands) process sequentially -- one at a time.
-Priority callbacks (stop:*, tapv:*) bypass the queue and run immediately so
-they can interrupt or unblock the currently-running handler.
+Priority callbacks (stop:*, tapv:*, askq:*) and typed answers to an open
+AskUserQuestion bypass the queue and run immediately so they can interrupt
+or unblock the currently-running handler.
 """
 
 import asyncio
-from typing import Any, Awaitable
+from typing import Any, Awaitable, Callable, Optional
 
 from telegram import Update
 from telegram.ext._baseupdateprocessor import BaseUpdateProcessor
@@ -31,15 +32,20 @@ class StopAwareUpdateProcessor(BaseUpdateProcessor):
 
     A tool-approval callback (``tapv:*``) arrives while a text handler holds
     the lock, awaiting that same user's Allow/Deny click -> it must run
-    concurrently too, or it would deadlock waiting behind itself.
+    concurrently too, or it would deadlock waiting behind itself. The same
+    holds for an AskUserQuestion button (``askq:*``) and for a text message
+    that answers an open question, which ``is_priority_message`` recognises.
     """
 
-    _PRIORITY_PREFIXES = ("stop:", "tapv:")
+    _PRIORITY_PREFIXES = ("stop:", "tapv:", "askq:")
 
-    def __init__(self) -> None:
+    def __init__(
+        self, is_priority_message: Optional[Callable[[object], bool]] = None
+    ) -> None:
         # High limit so priority callbacks are never blocked by semaphore
         super().__init__(max_concurrent_updates=256)
         self._sequential_lock = asyncio.Lock()
+        self._is_priority_message = is_priority_message
 
     @classmethod
     def _is_priority_callback(cls, update: object) -> bool:
@@ -59,7 +65,9 @@ class StopAwareUpdateProcessor(BaseUpdateProcessor):
         coroutine: Awaitable[Any],
     ) -> None:
         """Process an update, applying sequential lock for non-priority updates."""
-        if self._is_priority_callback(update):
+        if self._is_priority_callback(update) or (
+            self._is_priority_message is not None and self._is_priority_message(update)
+        ):
             # Run immediately -- no sequential lock
             await coroutine
         else:

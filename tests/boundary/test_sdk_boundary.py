@@ -22,6 +22,8 @@ import pytest
 from src.claude.exceptions import ClaudeMCPError, ClaudeTimeoutError
 from src.claude.sdk_integration import (
     GUARDED_TOOLS,
+    QUESTION_NO_USER_MSG,
+    QUESTION_UNANSWERED_MSG,
     TASK_STOPPED_MSG,
     StreamUpdate,
 )
@@ -577,3 +579,140 @@ def test_rule_matching(
     rule: str, tool: str, tool_input: Dict[str, Any], expected: bool
 ) -> None:
     assert rule_matches(rule, tool, tool_input) is expected
+
+
+# --------------------------------------------------------------------------
+# AskUserQuestion (roadmap 1.1)
+# --------------------------------------------------------------------------
+
+_QUESTIONS = [
+    {
+        "question": "Which database?",
+        "header": "Database",
+        "options": [{"label": "Postgres"}, {"label": "SQLite"}],
+        "multiSelect": False,
+    },
+    {
+        "question": "Which features?",
+        "header": "Features",
+        "options": [{"label": "Auth"}, {"label": "Billing"}],
+        "multiSelect": True,
+    },
+]
+
+
+def _ask(**extra: Any) -> Dict[str, Any]:
+    return scripted(
+        tool_use("AskUserQuestion", {"questions": _QUESTIONS, **extra}),
+        text("ok"),
+        result(),
+    )
+
+
+async def test_answers_reach_claude_as_the_tool_input(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    asked: List[Any] = []
+
+    async def answer(questions: List[Dict[str, Any]]) -> Dict[str, str]:
+        asked.append(questions)
+        return {"Which database?": "Postgres", "Which features?": "Auth, Billing"}
+
+    fake_cli.script(_ask())
+    await make_manager(
+        project_dir, claude_allowed_tools=["Read", "AskUserQuestion"]
+    ).execute_command("plan it", project_dir, question_callback=answer)
+
+    # A listed AskUserQuestion would be pre-approved and reach Claude with no
+    # answers, so it is routed to can_use_tool instead.
+    assert "AskUserQuestion" not in fake_cli.last.allowed_rules
+    assert asked == [_QUESTIONS]
+    decision = fake_cli.last.decision_for("AskUserQuestion")
+    assert decision.asked_sdk and decision.permitted
+    assert decision.updated_input == {
+        "questions": _QUESTIONS,
+        "answers": {"Which database?": "Postgres", "Which features?": "Auth, Billing"},
+    }
+
+
+async def test_unanswered_questions_tell_claude_to_proceed(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    async def no_answer(questions: List[Dict[str, Any]]) -> None:
+        return None
+
+    fake_cli.script(_ask())
+    await make_manager(project_dir).execute_command(
+        "plan it", project_dir, question_callback=no_answer
+    )
+
+    decision = fake_cli.last.decision_for("AskUserQuestion")
+    assert decision.denied
+    assert decision.message == QUESTION_UNANSWERED_MSG
+
+
+async def test_runs_with_nobody_to_ask_tell_claude_so(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """Webhook and scheduled runs pass no question callback."""
+    fake_cli.script(_ask())
+    await make_manager(
+        project_dir, claude_allowed_tools=["AskUserQuestion"]
+    ).execute_command("nightly", project_dir)
+
+    decision = fake_cli.last.decision_for("AskUserQuestion")
+    assert decision.asked_sdk and decision.denied
+    assert decision.message == QUESTION_NO_USER_MSG
+
+
+async def test_a_crashing_prompt_does_not_fail_the_run(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    async def broken(questions: List[Dict[str, Any]]) -> Dict[str, str]:
+        raise RuntimeError("telegram is down")
+
+    fake_cli.script(_ask())
+    response = await make_manager(project_dir).execute_command(
+        "plan it", project_dir, question_callback=broken
+    )
+
+    assert fake_cli.last.decision_for("AskUserQuestion").denied
+    assert response.content == "ok"
+
+
+async def test_waiting_for_an_answer_does_not_count_toward_the_timeout(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    async def slow_human(questions: List[Dict[str, Any]]) -> Dict[str, str]:
+        await asyncio.sleep(2.5)
+        return {"Which database?": "SQLite", "Which features?": "Auth"}
+
+    fake_cli.script(_ask())
+    response = await make_manager(
+        project_dir, claude_timeout_seconds=1
+    ).execute_command("plan it", project_dir, question_callback=slow_human)
+
+    assert fake_cli.last.decision_for("AskUserQuestion").permitted
+    assert response.content == "ok"
+
+
+async def test_waiting_for_approval_does_not_count_toward_the_timeout(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    async def slow_approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        await asyncio.sleep(2.5)
+        return True
+
+    fake_cli.script(
+        scripted(
+            tool_use("Edit", {"file_path": "app/main.py", "old_string": "a"}),
+            text("done"),
+            result(),
+        )
+    )
+    response = await _approval_manager(
+        project_dir, claude_timeout_seconds=1
+    ).execute_command("edit it", project_dir, approval_callback=slow_approval)
+
+    assert fake_cli.last.decision_for("Edit").permitted
+    assert response.content == "done"

@@ -11,7 +11,12 @@ import structlog
 from claude_agent_sdk import EffortLevel
 
 from ..config.settings import Settings
-from .sdk_integration import ClaudeResponse, ClaudeSDKManager, StreamUpdate
+from .sdk_integration import (
+    ClaudeResponse,
+    ClaudeSDKManager,
+    QuestionCallback,
+    StreamUpdate,
+)
 from .session import SessionManager
 
 logger = structlog.get_logger()
@@ -45,6 +50,7 @@ class ClaudeIntegration:
             Callable[[str, Dict[str, Any]], Awaitable[bool]]
         ] = None,
         effort: Optional[EffortLevel] = None,
+        question_callback: Optional[QuestionCallback] = None,
     ) -> ClaudeResponse:
         """Run Claude Code command with full integration."""
         logger.info(
@@ -97,6 +103,7 @@ class ClaudeIntegration:
                     images=images,
                     approval_callback=approval_callback,
                     effort=effort,
+                    question_callback=question_callback,
                 )
             except Exception as resume_error:
                 # If resume failed (e.g., session expired/missing on Claude's side),
@@ -125,6 +132,7 @@ class ClaudeIntegration:
                         images=images,
                         approval_callback=approval_callback,
                         effort=effort,
+                        question_callback=question_callback,
                     )
                 else:
                     raise
@@ -174,6 +182,7 @@ class ClaudeIntegration:
             Callable[[str, Dict[str, Any]], Awaitable[bool]]
         ] = None,
         effort: Optional[EffortLevel] = None,
+        question_callback: Optional[QuestionCallback] = None,
     ) -> ClaudeResponse:
         """Execute command via SDK."""
         return await self.sdk_manager.execute_command(
@@ -186,6 +195,7 @@ class ClaudeIntegration:
             images=images,
             approval_callback=approval_callback,
             effort=effort,
+            question_callback=question_callback,
         )
 
     async def _find_resumable_session(
