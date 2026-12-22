@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Richer interactive tool approval prompts**: Telegram now uses the SDK's human-readable permission title, display name and description when available, and includes the blocked path, decision reason and requesting sub-agent. The original redacted tool-input summary remains the fallback. SDK fields are escaped and bounded so an oversized CLI prompt cannot exceed Telegram's message limit, and the SDK `tool_use_id` is retained with each pending request for reliable identification (#232)
+
 ## [1.9.0] - 2026-12-04
 
 Minor release: `/effort` and reply/quote context are new behaviour. It also

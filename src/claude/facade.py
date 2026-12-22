@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import structlog
-from claude_agent_sdk import EffortLevel
+from claude_agent_sdk import EffortLevel, ToolPermissionContext
 
 from ..config.settings import Settings
 from .sdk_integration import ClaudeResponse, ClaudeSDKManager, StreamUpdate
@@ -42,7 +42,7 @@ class ClaudeIntegration:
         interrupt_event: Optional["asyncio.Event"] = None,
         images: Optional[List[Dict[str, str]]] = None,
         approval_callback: Optional[
-            Callable[[str, Dict[str, Any]], Awaitable[bool]]
+            Callable[[str, Dict[str, Any], ToolPermissionContext], Awaitable[bool]]
         ] = None,
         effort: Optional[EffortLevel] = None,
     ) -> ClaudeResponse:
@@ -171,7 +171,7 @@ class ClaudeIntegration:
         interrupt_event: Optional[asyncio.Event] = None,
         images: Optional[List[Dict[str, str]]] = None,
         approval_callback: Optional[
-            Callable[[str, Dict[str, Any]], Awaitable[bool]]
+            Callable[[str, Dict[str, Any], ToolPermissionContext], Awaitable[bool]]
         ] = None,
         effort: Optional[EffortLevel] = None,
     ) -> ClaudeResponse:
