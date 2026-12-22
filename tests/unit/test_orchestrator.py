@@ -4,7 +4,7 @@ import asyncio
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -1184,3 +1184,57 @@ async def test_agentic_text_does_not_say_stopped_twice(agentic_settings, deps):
     assert "No final response. Tools used: Bash, Read" in body
     assert "turn limit reached after 10 turns" in body
     assert body.count("⚠️") == 1
+
+
+async def test_agentic_text_keeps_sending_after_a_chunk_fails(agentic_settings, deps):
+    """A chunk Telegram refuses is reported, and the rest of the reply still
+    goes out instead of the whole run ending in a generic error (#241)."""
+    from telegram.error import Forbidden
+
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+
+    mock_response = MagicMock()
+    mock_response.session_id = "session-abc"
+    mock_response.content = ("a" * 3000) + "\n\n" + ("b" * 3000)
+    mock_response.tools_used = []
+
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(return_value=mock_response)
+
+    update = MagicMock()
+    update.effective_user.id = 123
+    update.message.text = "Help me with this code"
+    update.message.message_id = 1
+    update.message.chat.send_action = AsyncMock()
+
+    progress_msg = AsyncMock()
+    sent: list = []
+
+    async def reply_text(text, **kwargs):
+        sent.append(text)
+        if len(sent) == 1:
+            return progress_msg
+        if len(sent) == 2:
+            raise Forbidden("Forbidden: message is too old")
+        return MagicMock()
+
+    update.message.reply_text = AsyncMock(side_effect=reply_text)
+
+    context = MagicMock()
+    context.user_data = {}
+    context.bot_data = {
+        "settings": agentic_settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": None,
+    }
+
+    with patch("src.bot.orchestrator.asyncio.sleep", AsyncMock()):
+        await orchestrator.agentic_text(update, context)
+
+    replies = sent[1:]
+    assert replies[0].startswith("a")
+    assert replies[1].startswith("Failed to deliver part of the response")
+    assert "message is too old" in replies[1]
+    assert any(r.startswith("b") for r in replies[2:])
