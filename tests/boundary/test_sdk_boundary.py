@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
+from claude_agent_sdk import ToolPermissionContext
 
 from src.claude.exceptions import ClaudeMCPError, ClaudeTimeoutError
 from src.claude.sdk_integration import (
@@ -310,8 +311,12 @@ async def test_approval_prompt_decides_the_call(
 ) -> None:
     asked: List[Dict[str, Any]] = []
 
-    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
-        asked.append({"tool": tool_name, "input": tool_input})
+    async def approval(
+        tool_name: str, tool_input: Dict[str, Any], context: ToolPermissionContext
+    ) -> bool:
+        asked.append(
+            {"tool": tool_name, "input": tool_input, "id": context.tool_use_id}
+        )
         return user_says_yes
 
     fake_cli.script(
@@ -327,6 +332,9 @@ async def test_approval_prompt_decides_the_call(
     )
 
     assert [a["tool"] for a in asked] == ["Edit"]
+    # The CLI's tool_use_id reaches the prompt, so concurrent approvals for
+    # the same tool can be told apart (#232).
+    assert asked[0]["id"] == "toolu_01"
     decision = fake_cli.last.decision_for("Edit")
     assert decision.permitted is user_says_yes
     if not user_says_yes:
@@ -340,7 +348,9 @@ async def test_static_check_runs_before_the_approval_prompt(
     """A call outside the boundary is denied without asking the user."""
     asked: List[str] = []
 
-    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+    async def approval(
+        tool_name: str, tool_input: Dict[str, Any], context: ToolPermissionContext
+    ) -> bool:
         asked.append(tool_name)
         return True
 
@@ -365,7 +375,9 @@ async def test_gated_tool_is_stripped_even_when_not_guarded(
     callback too, or the prompt never shows."""
     asked: List[str] = []
 
-    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+    async def approval(
+        tool_name: str, tool_input: Dict[str, Any], context: ToolPermissionContext
+    ) -> bool:
         asked.append(tool_name)
         return False
 
@@ -387,7 +399,9 @@ async def test_gated_tool_is_stripped_even_when_not_guarded(
 async def test_approval_callback_crash_fails_closed(
     fake_cli: FakeCLI, project_dir: Path
 ) -> None:
-    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+    async def approval(
+        tool_name: str, tool_input: Dict[str, Any], context: ToolPermissionContext
+    ) -> bool:
         raise RuntimeError("telegram is down")
 
     fake_cli.script(
