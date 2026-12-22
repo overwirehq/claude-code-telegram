@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **Transient connection failures no longer silently drop replies**: Telegram progress, final-response, and global error messages now retry transport failures with bounded exponential backoff while invalid formatting still falls back immediately to plain text. Explicit proxies are applied to the separate `getUpdates` client as well as normal Bot API requests. Claude SDK streams must now end with a `ResultMessage`; an empty stream is retried, while a partially observed stream is not replayed because its tool calls may already have caused side effects (#241)
+- **Transient connection failures no longer silently drop replies**: Telegram progress, final-response and global error messages are now resent with bounded exponential backoff when the request certainly never reached Telegram (connection refused, connect or pool timeout), and after `RetryAfter` flood control of up to 30 seconds. A read timeout or a connection dropped while waiting for the response is not retried, because Telegram may already have accepted the message and a resend would post it twice. Each chunk of a reply is sent on its own: invalid formatting falls back to plain text, and any other failure is reported in a short notice while the remaining chunks still go out, instead of the whole reply ending in a generic error. Explicit proxies are applied to the separate `getUpdates` client as well as normal Bot API requests. Claude SDK streams must now end with a `ResultMessage`; an empty stream is retried, while a partially observed stream is not replayed because its tool calls may already have caused side effects (#241)
 
 ## [1.9.0] - 2026-12-04
 

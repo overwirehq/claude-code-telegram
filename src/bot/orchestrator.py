@@ -21,7 +21,7 @@ from telegram import (
     InputMediaPhoto,
     Update,
 )
-from telegram.error import BadRequest, NetworkError
+from telegram.error import NetworkError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -45,7 +45,7 @@ from .utils.image_extractor import (
     validate_image_path,
 )
 from .utils.quote_prompt import build_user_prompt
-from .utils.telegram_retry import retry_telegram_network
+from .utils.telegram_retry import retry_telegram_network, send_reply_chunk
 from .utils.working_directory import _update_working_directory_from_claude_response
 
 logger = structlog.get_logger()
@@ -1190,47 +1190,15 @@ class MessageOrchestrator:
             for i, message in enumerate(formatted_messages):
                 if not message.text or not message.text.strip():
                     continue
-                try:
-                    await retry_telegram_network(
-                        lambda: update.message.reply_text(
-                            message.text,
-                            parse_mode=message.parse_mode,
-                            reply_markup=None,  # No keyboards in agentic mode
-                            reply_to_message_id=(
-                                update.message.message_id if i == 0 else None
-                            ),
-                        )
-                    )
-                    if i < len(formatted_messages) - 1:
-                        await asyncio.sleep(0.5)
-                except BadRequest as send_err:
-                    logger.warning(
-                        "Failed to send formatted response, retrying as plain text",
-                        error=str(send_err),
-                        message_index=i,
-                    )
-                    try:
-                        await retry_telegram_network(
-                            lambda: update.message.reply_text(
-                                message.text,
-                                reply_markup=None,
-                                reply_to_message_id=(
-                                    update.message.message_id if i == 0 else None
-                                ),
-                            )
-                        )
-                    except Exception as plain_err:
-                        plain_error_text = str(plain_err)[:150]
-                        await retry_telegram_network(
-                            lambda: update.message.reply_text(
-                                f"Failed to deliver response "
-                                f"(Telegram error: {plain_error_text}). "
-                                f"Please try again.",
-                                reply_to_message_id=(
-                                    update.message.message_id if i == 0 else None
-                                ),
-                            )
-                        )
+                await send_reply_chunk(
+                    update.message,
+                    message.text,
+                    parse_mode=message.parse_mode,
+                    reply_markup=None,  # No keyboards in agentic mode
+                    reply_to_message_id=(update.message.message_id if i == 0 else None),
+                )
+                if i < len(formatted_messages) - 1:
+                    await asyncio.sleep(0.5)
 
             # Send images separately if caption wasn't used
             if images:
