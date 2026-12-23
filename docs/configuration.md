@@ -101,7 +101,9 @@ check still applying (`APPROVED_DIRECTORY`, Bash boundary, interactive
 approval). Sending a message while the prompt is open sends the plan back
 with your feedback, and Claude revises it. Cancel, Stop or the timeout end
 the run with nothing changed. Claude can also switch to plan mode by itself
-during an ordinary message; its plan is reviewed the same way.
+during an ordinary message; its plan is reviewed the same way. Until a plan
+is approved the bot refuses file edits (`Write`, `Edit`, `MultiEdit`,
+`NotebookEdit`), whatever the model attempts.
 
 ```bash
 # Seconds to wait for a verdict on a plan before cancelling it (default: 900)

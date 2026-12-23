@@ -23,6 +23,7 @@ from src.claude.exceptions import ClaudeMCPError, ClaudeTimeoutError
 from src.claude.sdk_integration import (
     GUARDED_TOOLS,
     PLAN_MISSING_MSG,
+    PLAN_MODE_EDIT_MSG,
     PLAN_REJECTED_MSG,
     QUESTION_NO_USER_MSG,
     QUESTION_UNANSWERED_MSG,
@@ -907,3 +908,123 @@ async def test_a_plan_without_text_goes_back_to_claude(
     decision = fake_cli.last.decision_for("ExitPlanMode")
     assert decision.denied and not decision.interrupt
     assert decision.message == PLAN_MISSING_MSG
+
+
+# --------------------------------------------------------------------------
+# Plan mode is read-only until the plan is approved
+# --------------------------------------------------------------------------
+
+
+def _write(name: str, tool_id: str) -> Dict[str, Any]:
+    return tool_use(
+        "Write", {"file_path": f"app/{name}", "content": "x"}, tool_id=tool_id
+    )
+
+
+def _decisions(fake_cli: FakeCLI, tool_name: str) -> List[Any]:
+    return [d for d in fake_cli.last.decisions if d.tool_name == tool_name]
+
+
+async def test_plan_mode_blocks_writes_until_the_plan_is_approved(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """The CLI sends a Write in plan mode to can_use_tool, which would allow
+    any path inside the project; the bot's hook has to refuse it."""
+    seen: List[str] = []
+    fake_cli.script(
+        scripted(
+            _write("early.py", "toolu_01"),
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="toolu_02"),
+            _write("late.py", "toolu_03"),
+            text("done"),
+            result(),
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve"), seen),
+    )
+
+    early, late = _decisions(fake_cli, "Write")
+    assert early.outcome == "denied_by_hook"
+    assert early.message == PLAN_MODE_EDIT_MSG
+    assert seen == [_PLAN]
+    assert late.asked_sdk and late.permitted
+
+
+async def test_plan_mode_claude_enters_itself_is_read_only_too(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    fake_cli.script(
+        scripted(
+            _write("before.py", "toolu_01"),
+            tool_use("EnterPlanMode", {}, tool_id="toolu_02"),
+            _write("during.py", "toolu_03"),
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="toolu_04"),
+            _write("after.py", "toolu_05"),
+            result(),
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        plan_callback=_verdict(PlanDecision("approve")),
+    )
+
+    before, during, after = _decisions(fake_cli, "Write")
+    assert before.permitted
+    assert during.outcome == "denied_by_hook"
+    assert after.permitted
+
+
+async def test_a_plan_sent_back_for_revision_stays_read_only(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    fake_cli.script(
+        scripted(
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="toolu_01"),
+            tool_use(
+                "Edit",
+                {"file_path": "app/main.py", "old_string": "a", "new_string": "b"},
+                tool_id="toolu_02",
+            ),
+            result(),
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("revise", "smaller")),
+    )
+
+    assert fake_cli.last.decision_for("Edit").outcome == "denied_by_hook"
+
+
+async def test_the_plan_file_stays_writable_in_plan_mode(
+    fake_cli: FakeCLI,
+    project_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".claude" / "plans").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    plan_file = home / ".claude" / "plans" / "plan.md"
+    fake_cli.script(
+        scripted(
+            tool_use("Write", {"file_path": str(plan_file), "content": _PLAN}),
+            result(),
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users", project_dir, permission_mode="plan"
+    )
+
+    assert fake_cli.last.decision_for("Write").permitted

@@ -27,6 +27,10 @@ from claude_agent_sdk import (
     CLIJSONDecodeError,
     CLINotFoundError,
     EffortLevel,
+    HookContext,
+    HookInput,
+    HookJSONOutput,
+    HookMatcher,
     Message,
     PermissionMode,
     PermissionResultAllow,
@@ -327,6 +331,20 @@ INTERACTIVE_TOOLS = frozenset({ASK_USER_QUESTION_TOOL, EXIT_PLAN_MODE_TOOL})
 # In "default" mode every guarded tool still goes through the callback.
 PLAN_APPROVED_MODE: PermissionMode = "default"
 
+# Tools that change files. Plan mode is read-only until the plan is approved,
+# but the CLI still sends these to can_use_tool there, and the callback
+# would allow any path inside the approved directory -- so a Write before
+# ExitPlanMode would land. _make_plan_mode_hook denies them while the CLI
+# reports permission_mode "plan".
+PLAN_BLOCKED_TOOLS = frozenset(
+    {"Write", "Edit", "MultiEdit", "NotebookEdit", "create_file", "edit_file"}
+)
+
+PLAN_MODE_EDIT_MSG = (
+    "Plan mode is read-only: do not change files until the plan is approved. "
+    "Write the plan to the plan file and call ExitPlanMode to submit it."
+)
+
 # Cap on a plan read back from the CLI's plan file.
 _MAX_PLAN_CHARS = 100_000
 
@@ -435,6 +453,51 @@ async def _review_plan(
         )
     logger.info("Plan rejected", answered=decision is not None)
     return PermissionResultDeny(message=PLAN_REJECTED_MSG, interrupt=True)
+
+
+def _make_plan_mode_hook() -> Any:
+    """Create a PreToolUse hook that keeps plan mode read-only.
+
+    The permission mode comes from the CLI's own hook input, so it covers a
+    run started with ``permission_mode="plan"`` and plan mode Claude enters
+    by itself with EnterPlanMode (which never reaches can_use_tool). The CLI
+    reports "default" once the plan is approved, and edits go through again.
+    Claude Code's internal paths, such as the plan file in
+    ``~/.claude/plans/``, stay writable.
+    """
+
+    async def pre_tool_use(
+        input_data: HookInput,
+        tool_use_id: Optional[str],
+        context: HookContext,
+    ) -> HookJSONOutput:
+        if (
+            input_data["hook_event_name"] != "PreToolUse"
+            or input_data.get("permission_mode") != "plan"
+            or input_data["tool_name"] not in PLAN_BLOCKED_TOOLS
+        ):
+            return {}
+        tool_input = input_data["tool_input"]
+        file_path = next(
+            (tool_input.get(key) for key in _FILE_PATH_KEYS if tool_input.get(key)),
+            None,
+        )
+        if file_path and _is_claude_internal_path(str(file_path)):
+            return {}
+        logger.info(
+            "Denied edit in plan mode",
+            tool_name=input_data["tool_name"],
+            file_path=file_path,
+        )
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": PLAN_MODE_EDIT_MSG,
+            }
+        }
+
+    return pre_tool_use
 
 
 class UserWaitClock:
@@ -834,6 +897,14 @@ class ClaudeSDKManager:
                 setting_sources=["project"],
                 stderr=_stderr_callback,
             )
+
+            # Plan mode stays read-only until the plan is approved, whatever
+            # the CLI sends to can_use_tool meanwhile.
+            plan_mode_hook = HookMatcher(
+                matcher="|".join(sorted(PLAN_BLOCKED_TOOLS)),
+                hooks=[_make_plan_mode_hook()],
+            )
+            options.hooks = {"PreToolUse": [plan_mode_hook]}
 
             # Pass MCP server configuration if enabled
             if self.config.enable_mcp and self.config.mcp_config_path:

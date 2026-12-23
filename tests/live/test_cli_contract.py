@@ -236,6 +236,33 @@ async def test_pre_tool_use_hook_deny_wins_over_the_callback(
     assert not (project_dir / "app" / f"{marker}.txt").exists()
 
 
+async def test_enter_plan_mode_is_not_asked_and_hooks_see_the_plan_mode(
+    monkeypatch: pytest.MonkeyPatch, project_dir: Path
+) -> None:
+    """Fake: EnterPlanMode runs without a can_use_tool request, and later
+    PreToolUse hooks get ``permission_mode: "plan"`` -- what the bot's
+    plan-mode hook relies on to keep plan mode read-only."""
+    seen: List[Tuple[str, Optional[str]]] = []
+
+    async def record(
+        input_data: Dict[str, Any], tool_use_id: Optional[str], context: Any
+    ) -> Dict[str, Any]:
+        seen.append((input_data["tool_name"], input_data.get("permission_mode")))
+        return {}
+
+    run = await run_cli(
+        monkeypatch,
+        "Call the EnterPlanMode tool. Then use the Read tool on app/main.py.",
+        project_dir,
+        hooks={"PreToolUse": [HookMatcher(hooks=[record])]},
+    )
+    run.require("EnterPlanMode")
+    run.require("Read")
+    assert "EnterPlanMode" not in run.asked_tools
+    assert ("EnterPlanMode", "default") in seen
+    assert ("Read", "plan") in seen
+
+
 # --------------------------------------------------------------------------
 # Message stream shape
 # --------------------------------------------------------------------------
