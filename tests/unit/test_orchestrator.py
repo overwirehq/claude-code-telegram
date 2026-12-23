@@ -82,8 +82,8 @@ def deps():
     }
 
 
-def test_agentic_registers_7_commands(agentic_settings, deps):
-    """Agentic mode registers its seven supported commands."""
+def test_agentic_registers_9_commands(agentic_settings, deps):
+    """Agentic mode registers its nine supported commands."""
     orchestrator = MessageOrchestrator(agentic_settings, deps)
     app = MagicMock()
     app.add_handler = MagicMock()
@@ -100,7 +100,8 @@ def test_agentic_registers_7_commands(agentic_settings, deps):
     ]
     commands = [h[0][0].commands for h in cmd_handlers]
 
-    assert len(cmd_handlers) == 7
+    assert len(cmd_handlers) == 9
+    assert frozenset({"mode"}) in commands
     assert frozenset({"start"}) in commands
     assert frozenset({"new"}) in commands
     assert frozenset({"status"}) in commands
@@ -152,16 +153,16 @@ def test_agentic_registers_text_document_photo_handlers(agentic_settings, deps):
 
     # 5 message handlers (text, document, photo, voice, unknown commands passthrough)
     assert len(msg_handlers) == 5
-    # 3 callback handlers (stop: + tapv: + cd:)
-    assert len(cb_handlers) == 3
+    # 5 callback handlers (stop: + askq: + tapv: + mode: + cd:)
+    assert len(cb_handlers) == 5
 
 
 async def test_agentic_bot_commands(agentic_settings, deps):
-    """Agentic mode returns 7 bot commands."""
+    """Agentic mode returns 9 bot commands."""
     orchestrator = MessageOrchestrator(agentic_settings, deps)
     commands = await orchestrator.get_bot_commands()
 
-    assert len(commands) == 7
+    assert len(commands) == 9
     cmd_names = [c.command for c in commands]
     assert cmd_names == [
         "start",
@@ -169,6 +170,8 @@ async def test_agentic_bot_commands(agentic_settings, deps):
         "status",
         "verbose",
         "effort",
+        "mode",
+        "plan",
         "repo",
         "restart",
     ]
@@ -349,7 +352,7 @@ async def test_agentic_callback_scoped_to_cd_pattern(agentic_settings, deps):
         if isinstance(call[0][0], CallbackQueryHandler)
     ]
 
-    assert len(cb_handlers) == 3
+    assert len(cb_handlers) == 5
     # Find the cd: handler by pattern
     cd_handler = [h for h in cb_handlers if h.pattern and h.pattern.match("cd:x")]
     assert len(cd_handler) == 1
@@ -825,8 +828,10 @@ async def test_thread_mode_loads_and_persists_thread_state(group_thread_settings
     async def dummy_handler(update, context):
         assert context.user_data["claude_session_id"] == "old-session"
         assert context.user_data["claude_effort"] == "high"
+        assert context.user_data["permission_mode"] == "plan"
         context.user_data["claude_session_id"] = "new-session"
         context.user_data["claude_effort"] = "max"
+        context.user_data["permission_mode"] = "acceptEdits"
 
     wrapped = orchestrator._inject_deps(dummy_handler)
 
@@ -844,8 +849,11 @@ async def test_thread_mode_loads_and_persists_thread_state(group_thread_settings
                 "current_directory": str(project_path),
                 "claude_session_id": "old-session",
                 "claude_effort": "high",
+                "permission_mode": "plan",
             }
-        }
+        },
+        # Another topic's mode, left over in user_data, must not leak in
+        "permission_mode": "default",
     }
 
     await wrapped(update, context)
@@ -857,6 +865,10 @@ async def test_thread_mode_loads_and_persists_thread_state(group_thread_settings
     assert (
         context.user_data["thread_state"]["-1001234567890:777"]["claude_effort"]
         == "max"
+    )
+    assert (
+        context.user_data["thread_state"]["-1001234567890:777"]["permission_mode"]
+        == "acceptEdits"
     )
 
 
@@ -1184,3 +1196,365 @@ async def test_agentic_text_does_not_say_stopped_twice(agentic_settings, deps):
     assert "No final response. Tools used: Bash, Read" in body
     assert "turn limit reached after 10 turns" in body
     assert body.count("⚠️") == 1
+
+
+async def test_agentic_text_routes_questions_and_answers(agentic_settings, deps):
+    """A run gets a question callback; a message sent while a question is
+    open answers it instead of starting another Claude run (roadmap 1.1)."""
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    claude_integration = AsyncMock()
+    answers = {}
+
+    async def run_command(**kwargs):
+        answers.update(await kwargs["question_callback"]([{"question": "Name?"}]))
+        response = MagicMock()
+        response.session_id = "s"
+        response.content = "done"
+        response.tools_used = []
+        return response
+
+    claude_integration.run_command = AsyncMock(side_effect=run_command)
+
+    def make_update(text):
+        update = MagicMock()
+        update.effective_user.id = 123
+        update.effective_chat.id = 55
+        update.effective_message.message_thread_id = None
+        update.message.text = text
+        update.message.chat.id = 55
+        update.message.message_thread_id = None
+        update.message.message_id = 1
+        update.message.chat.send_action = AsyncMock()
+        update.message.reply_text = AsyncMock(return_value=AsyncMock())
+        return update
+
+    context = MagicMock()
+    context.user_data = {}
+    context.bot.send_message = AsyncMock(return_value=AsyncMock())
+    context.bot_data = {
+        "settings": agentic_settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": None,
+    }
+
+    run = asyncio.ensure_future(
+        orchestrator.agentic_text(make_update("build it"), context)
+    )
+    for _ in range(50):
+        if context.bot.send_message.await_count:
+            break
+        await asyncio.sleep(0.01)
+    assert "Name?" in context.bot.send_message.await_args.kwargs["text"]
+
+    await orchestrator.agentic_text(make_update("billing-api"), context)
+    await asyncio.wait_for(run, 2)
+
+    assert answers == {"Name?": "billing-api"}
+    claude_integration.run_command.assert_awaited_once()
+
+
+def _plan_update():
+    update = MagicMock()
+    update.effective_user.id = 123
+    update.effective_chat.id = 55
+    update.effective_message.message_thread_id = None
+    update.message.message_id = 1
+    update.message.message_thread_id = None
+    update.message.chat.send_action = AsyncMock()
+    update.message.reply_text = AsyncMock(return_value=AsyncMock())
+    return update
+
+
+async def test_plan_without_a_task_shows_usage(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    update = _plan_update()
+    context = MagicMock()
+    context.args = []
+    context.bot_data = {"claude_integration": AsyncMock()}
+
+    await orchestrator.agentic_plan(update, context)
+
+    assert "Usage" in update.message.reply_text.await_args.args[0]
+    context.bot_data["claude_integration"].run_command.assert_not_called()
+
+
+async def test_plan_runs_in_plan_mode_with_a_reviewer(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    response = MagicMock()
+    response.session_id = "s"
+    response.content = "Done"
+    response.tools_used = []
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(return_value=response)
+    audit_logger = AsyncMock()
+
+    update = _plan_update()
+    context = MagicMock()
+    context.args = ["add", "a", "users", "table"]
+    context.user_data = {}
+    context.bot_data = {
+        "settings": agentic_settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": audit_logger,
+    }
+
+    await orchestrator.agentic_plan(update, context)
+
+    kwargs = claude_integration.run_command.await_args.kwargs
+    assert kwargs["prompt"] == "add a users table"
+    assert kwargs["permission_mode"] == "plan"
+    assert kwargs["plan_callback"].func == orchestrator.questions.review_plan
+    assert audit_logger.log_command.await_args.kwargs["command"] == "plan"
+
+
+async def test_ordinary_messages_can_still_review_a_plan(agentic_settings, deps):
+    """Claude may enter plan mode on its own, so every run gets a reviewer,
+    but only /plan starts in plan mode."""
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    response = MagicMock()
+    response.session_id = "s"
+    response.content = "Done"
+    response.tools_used = []
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(return_value=response)
+
+    update = _plan_update()
+    update.message.text = "add a users table"
+    context = MagicMock()
+    context.user_data = {}
+    context.bot_data = {
+        "settings": agentic_settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": None,
+    }
+
+    await orchestrator.agentic_text(update, context)
+
+    kwargs = claude_integration.run_command.await_args.kwargs
+    assert kwargs["permission_mode"] is None
+    assert kwargs["plan_callback"] is not None
+
+
+# --------------------------------------------------------------------------
+# /mode (roadmap 1.3)
+# --------------------------------------------------------------------------
+
+
+def _mode_context(settings, args=None, user_data=None):
+    context = MagicMock()
+    context.args = args or []
+    context.user_data = {} if user_data is None else user_data
+    context.bot_data = {"settings": settings, "audit_logger": AsyncMock()}
+    return context
+
+
+def _buttons(reply_markup):
+    return [b.callback_data for row in reply_markup.inline_keyboard for b in row]
+
+
+async def test_mode_without_args_shows_the_picker(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    update = _plan_update()
+    context = _mode_context(agentic_settings)
+
+    await orchestrator.agentic_mode_command(update, context)
+
+    call = update.message.reply_text.await_args
+    assert "<code>default</code>" in call.args[0]
+    assert _buttons(call.kwargs["reply_markup"]) == [
+        "mode:default",
+        "mode:acceptEdits",
+        "mode:plan",
+    ]
+
+
+async def test_mode_picker_offers_auto_and_bypass_without_validation(tmp_dir, deps):
+    settings = create_test_config(
+        approved_directory=str(tmp_dir), agentic_mode=True, disable_tool_validation=True
+    )
+    orchestrator = MessageOrchestrator(settings, deps)
+    update = _plan_update()
+
+    await orchestrator.agentic_mode_command(update, _mode_context(settings))
+
+    buttons = _buttons(update.message.reply_text.await_args.kwargs["reply_markup"])
+    assert "mode:auto" in buttons and "mode:bypass" in buttons
+
+
+async def test_mode_sets_the_conversation_mode(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    update = _plan_update()
+    context = _mode_context(agentic_settings, ["accept"])
+
+    await orchestrator.agentic_mode_command(update, context)
+
+    assert context.user_data["permission_mode"] == "acceptEdits"
+    assert "acceptEdits" in update.message.reply_text.await_args.args[0]
+    audit = context.bot_data["audit_logger"].log_command.await_args.kwargs
+    assert audit["command"] == "mode" and audit["args"] == ["acceptEdits"]
+
+
+@pytest.mark.parametrize("args", [["auto"], ["bypass"], ["turbo"], ["plan", "x"]])
+async def test_mode_rejects_unknown_or_unavailable(agentic_settings, deps, args):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    update = _plan_update()
+    context = _mode_context(agentic_settings, args)
+
+    await orchestrator.agentic_mode_command(update, context)
+
+    assert "permission_mode" not in context.user_data
+    assert "Unknown or unavailable" in update.message.reply_text.await_args.args[0]
+
+
+async def test_mode_button_sets_the_mode(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    update = MagicMock()
+    update.callback_query.data = "mode:plan"
+    update.callback_query.answer = AsyncMock()
+    update.callback_query.edit_message_text = AsyncMock()
+    context = _mode_context(agentic_settings)
+
+    await orchestrator._handle_mode_callback(update, context)
+
+    assert context.user_data["permission_mode"] == "plan"
+    edited = update.callback_query.edit_message_text.await_args
+    assert "<code>plan</code>" in edited.args[0]
+
+
+async def test_mode_button_rejects_unavailable_mode(agentic_settings, deps):
+    """A stale or forged button cannot switch on bypass."""
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    update = MagicMock()
+    update.callback_query.data = "mode:bypass"
+    update.callback_query.answer = AsyncMock()
+    context = _mode_context(agentic_settings)
+
+    await orchestrator._handle_mode_callback(update, context)
+
+    assert "permission_mode" not in context.user_data
+    assert update.callback_query.answer.await_args.kwargs["show_alert"] is True
+
+
+async def _run_text(orchestrator, settings, user_data, text="do it", plan=None):
+    response = MagicMock()
+    response.session_id = "s"
+    response.content = "Done"
+    response.tools_used = []
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(return_value=response)
+
+    update = _plan_update()
+    update.message.text = text
+    context = MagicMock()
+    context.args = plan or []
+    context.user_data = user_data
+    context.bot_data = {
+        "settings": settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": None,
+    }
+    if plan:
+        await orchestrator.agentic_plan(update, context)
+    else:
+        await orchestrator.agentic_text(update, context)
+    progress_text = update.message.reply_text.await_args_list[0].args[0]
+    return claude_integration.run_command.await_args.kwargs, progress_text
+
+
+async def test_text_run_in_accept_edits(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    kwargs, progress = await _run_text(
+        orchestrator, agentic_settings, {"permission_mode": "acceptEdits"}
+    )
+
+    assert kwargs["permission_mode"] is None  # the CLI stays in default
+    assert kwargs["accept_edits"] is True
+    assert kwargs["plan_approved_mode"] == "default"
+    assert progress == "Working... · Mode: acceptEdits"
+
+
+async def test_text_run_in_plan_mode(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    kwargs, progress = await _run_text(
+        orchestrator, agentic_settings, {"permission_mode": "plan"}
+    )
+
+    assert kwargs["permission_mode"] == "plan"
+    assert kwargs["accept_edits"] is False
+    assert progress == "Working... · Mode: plan"
+
+
+async def test_default_mode_keeps_the_plain_progress_text(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    kwargs, progress = await _run_text(orchestrator, agentic_settings, {})
+
+    assert kwargs["permission_mode"] is None
+    assert kwargs["accept_edits"] is False
+    assert progress == "Working..."
+
+
+async def test_plan_command_keeps_the_conversation_mode_for_after(
+    agentic_settings, deps
+):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    kwargs, progress = await _run_text(
+        orchestrator,
+        agentic_settings,
+        {"permission_mode": "acceptEdits"},
+        plan=["add", "users"],
+    )
+
+    assert kwargs["permission_mode"] == "plan"
+    assert kwargs["accept_edits"] is True
+    assert progress == "Working... · Mode: plan"
+
+
+async def test_status_shows_the_mode(agentic_settings, deps):
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    update = MagicMock()
+    update.effective_user.id = 123
+    update.message.reply_text = AsyncMock()
+    context = MagicMock()
+    context.user_data = {"permission_mode": "plan"}
+    context.bot_data = {"rate_limiter": None}
+
+    await orchestrator.agentic_status(update, context)
+
+    assert "Mode: plan" in update.message.reply_text.call_args.args[0]
+
+
+async def test_media_runs_follow_the_mode_and_can_review_plans(agentic_settings, deps):
+    """Photo and voice runs use the conversation mode too; in plan mode they
+    need a reviewer, or the plan would be allowed unreviewed."""
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+    response = MagicMock()
+    response.session_id = "s"
+    response.content = "Done"
+    response.tools_used = []
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(return_value=response)
+    update = _plan_update()
+    context = MagicMock()
+    context.user_data = {"permission_mode": "plan"}
+    context.bot_data = {"claude_integration": claude_integration, "storage": None}
+
+    await orchestrator._handle_agentic_media_message(
+        update=update,
+        context=context,
+        prompt="what is this?",
+        progress_msg=AsyncMock(),
+        user_id=123,
+        chat=update.message.chat,
+    )
+
+    kwargs = claude_integration.run_command.await_args.kwargs
+    assert kwargs["permission_mode"] == "plan"
+    assert kwargs["plan_callback"].func == orchestrator.questions.review_plan

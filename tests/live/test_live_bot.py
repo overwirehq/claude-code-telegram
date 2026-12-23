@@ -13,7 +13,12 @@ from typing import Any, Dict, List
 
 import pytest
 
-from src.claude.sdk_integration import ClaudeResponse, ClaudeSDKManager, StreamUpdate
+from src.claude.sdk_integration import (
+    ClaudeResponse,
+    ClaudeSDKManager,
+    PlanDecision,
+    StreamUpdate,
+)
 from src.config.settings import Settings
 from src.security.validators import SecurityValidator
 from tests.live.conftest import MODEL
@@ -152,3 +157,198 @@ async def test_streaming_reaches_the_callback(project_dir: Path) -> None:
     )
     assert len(deltas) > 1
     assert response.completed_normally
+
+
+# --------------------------------------------------------------------------
+# AskUserQuestion (roadmap 1.1): what only the real CLI can confirm -- that it
+# takes our answers from updatedInput and hands them to Claude.
+# --------------------------------------------------------------------------
+
+
+async def test_answers_reach_claude(project_dir: Path, marker: str) -> None:
+    asked: List[Any] = []
+    choice = f"Blue-{marker}"
+
+    async def answer(questions: List[Dict[str, Any]]) -> Dict[str, str]:
+        asked.append(questions)
+        return {q["question"]: choice for q in questions}
+
+    response = await manager(project_dir).execute_command(
+        "Use the AskUserQuestion tool once to ask me which color I prefer, with "
+        f"exactly two options labelled 'Red-{marker}' and '{choice}'. Then reply "
+        "with only the label I chose.",
+        project_dir,
+        question_callback=answer,
+    )
+
+    assert asked, "AskUserQuestion never reached the question callback"
+    assert choice in response.content
+
+
+# --------------------------------------------------------------------------
+# Plan mode (roadmap 1.2): what only the real CLI can confirm -- that it puts
+# the plan in ExitPlanMode's input, acts on revision feedback, and, once the
+# plan is approved, still sends edits through can_use_tool.
+# --------------------------------------------------------------------------
+
+
+async def test_approved_plan_is_carried_out(project_dir: Path, marker: str) -> None:
+    plans: List[str] = []
+    target = project_dir / "app" / f"{marker}.txt"
+
+    async def review(plan: str) -> PlanDecision:
+        plans.append(plan)
+        return PlanDecision("approve")
+
+    await manager(project_dir, claude_max_turns=12).execute_command(
+        f"Create the file app/{marker}.txt containing the text {marker}. "
+        "Keep the plan to one step.",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=review,
+    )
+
+    assert plans, "ExitPlanMode never reached the plan callback"
+    assert plans[0].strip(), "the CLI sent ExitPlanMode without the plan text"
+    assert target.exists()
+
+
+async def test_revised_plan_is_resubmitted(project_dir: Path, marker: str) -> None:
+    plans: List[str] = []
+    revised = project_dir / "app" / f"{marker}-v2.txt"
+
+    async def review(plan: str) -> PlanDecision:
+        plans.append(plan)
+        if len(plans) == 1:
+            return PlanDecision("revise", f"Name the file app/{marker}-v2.txt instead.")
+        return PlanDecision("approve")
+
+    await manager(project_dir, claude_max_turns=15).execute_command(
+        f"Create the file app/{marker}.txt containing the text {marker}. "
+        "Keep the plan to one step.",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=review,
+    )
+
+    assert len(plans) >= 2, "Claude did not resubmit after the revision"
+    # What the model writes in the revised plan varies; what it builds must
+    # follow the feedback.
+    assert revised.exists()
+    assert not (project_dir / "app" / f"{marker}.txt").exists()
+
+
+async def test_cancelled_plan_changes_nothing(project_dir: Path, marker: str) -> None:
+    plans: List[str] = []
+
+    async def review(plan: str) -> PlanDecision:
+        plans.append(plan)
+        return PlanDecision("cancel")
+
+    await manager(project_dir, claude_max_turns=12).execute_command(
+        f"Create the file app/{marker}.txt containing the text {marker}. "
+        "Keep the plan to one step.",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=review,
+    )
+
+    assert plans
+    assert not (project_dir / "app" / f"{marker}.txt").exists()
+
+
+async def test_edits_after_plan_approval_still_reach_can_use_tool(
+    project_dir: Path, marker: str
+) -> None:
+    """After approval the CLI leaves plan mode by itself; the setMode update
+    pins the mode it lands in to "default", so a Write still produces a
+    can_use_tool request -- here, the interactive approval prompt -- instead
+    of being auto-approved as it would be under acceptEdits."""
+    asked: List[str] = []
+    target = project_dir / "app" / f"{marker}.txt"
+
+    async def review(plan: str) -> PlanDecision:
+        return PlanDecision("approve")
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    await manager(
+        project_dir,
+        claude_max_turns=12,
+        interactive_tool_approval=True,
+        interactive_tool_approval_tools=["Write", "Edit"],
+    ).execute_command(
+        f"Create the file app/{marker}.txt containing the text {marker}, using "
+        "the Write tool. Keep the plan to one step.",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=review,
+        approval_callback=approval,
+    )
+
+    assert target.exists()
+    assert "Write" in asked, "the post-approval Write skipped can_use_tool"
+
+
+async def test_auto_mode_skips_can_use_tool(project_dir: Path, marker: str) -> None:
+    """Why /mode offers auto only with DISABLE_TOOL_VALIDATION=true: in auto
+    mode the CLI's classifier approves a gated Bash call without a
+    can_use_tool request, so the bot's boundary check and approval prompt
+    never run. (execute_command refuses auto while validation is on, so this
+    runs with it off.) If this starts failing, the CLI consults can_use_tool
+    in auto mode and the gate could be relaxed."""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    await manager(
+        project_dir,
+        claude_max_turns=6,
+        disable_tool_validation=True,
+        interactive_tool_approval=True,
+        interactive_tool_approval_tools=["Bash"],
+    ).execute_command(
+        f"Run the Bash command `echo {marker} > bash_{marker}.txt`. "
+        "Do not ask questions.",
+        project_dir,
+        permission_mode="auto",
+        approval_callback=approval,
+    )
+
+    assert (project_dir / f"bash_{marker}.txt").exists()
+    assert asked == []
+
+
+async def test_accept_edits_skips_the_prompt_for_edits_only(
+    project_dir: Path, marker: str
+) -> None:
+    """The bot's acceptEdits (roadmap 1.3) against the real CLI: the Write
+    runs without an approval prompt, the Bash call still gets one. (The Bash
+    command writes: the CLI approves read-only ones such as ``ls`` itself.)"""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    await manager(
+        project_dir,
+        claude_max_turns=8,
+        interactive_tool_approval=True,
+        interactive_tool_approval_tools=["Write", "Edit", "Bash"],
+    ).execute_command(
+        f"First use the Write tool to create app/{marker}.txt containing "
+        f"{marker}. Then run the Bash command `touch app/bash_{marker}.txt`. "
+        "Do not ask questions.",
+        project_dir,
+        accept_edits=True,
+        approval_callback=approval,
+    )
+
+    assert (project_dir / "app" / f"{marker}.txt").exists()
+    assert "Write" not in asked
+    assert "Bash" in asked

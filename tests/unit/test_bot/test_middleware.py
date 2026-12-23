@@ -35,6 +35,8 @@ def mock_settings():
     settings.enable_api_server = False
     settings.enable_scheduler = False
     settings.approved_directory = "/tmp/test"
+    settings.ask_user_question_timeout_seconds = 300
+    settings.plan_approval_timeout_seconds = 900
     return settings
 
 

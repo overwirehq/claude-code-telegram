@@ -88,6 +88,38 @@ class Settings(BaseSettings):
         ),
     )
 
+    ask_user_question_timeout_seconds: int = Field(
+        300,
+        gt=0,
+        description=(
+            "Seconds to wait for the user to answer one of Claude's "
+            "AskUserQuestion questions before telling Claude to proceed "
+            "without an answer. Not counted toward CLAUDE_TIMEOUT_SECONDS"
+        ),
+    )
+
+    default_permission_mode: Literal[
+        "default", "acceptEdits", "plan", "auto", "bypass"
+    ] = Field(
+        "default",
+        description=(
+            "Permission mode a conversation starts in until /mode changes it: "
+            "default, acceptEdits (file edits skip the approval prompt; the "
+            "directory checks still apply), plan (every message plans first), "
+            "auto or bypass (both need DISABLE_TOOL_VALIDATION=true)"
+        ),
+    )
+
+    plan_approval_timeout_seconds: int = Field(
+        900,
+        gt=0,
+        description=(
+            "Seconds to wait for the user to approve, revise or cancel a plan "
+            "Claude submits in plan mode before cancelling it. Not counted "
+            "toward CLAUDE_TIMEOUT_SECONDS"
+        ),
+    )
+
     # Claude settings
     claude_binary_path: Optional[str] = Field(
         None, description="Path to Claude CLI binary (deprecated)"
@@ -138,6 +170,7 @@ class Settings(BaseSettings):
             "TodoWrite",
             "WebSearch",
             "Skill",
+            "AskUserQuestion",
         ],
         description="List of allowed Claude tools",
     )
@@ -498,6 +531,16 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_cross_field_dependencies(self) -> "Settings":
         """Validate dependencies between fields."""
+        if (
+            self.default_permission_mode in ("auto", "bypass")
+            and not self.disable_tool_validation
+        ):
+            raise ValueError(
+                f"default_permission_mode '{self.default_permission_mode}' "
+                "requires disable_tool_validation=true: the CLI approves "
+                "tool calls itself in that mode, skipping the directory checks"
+            )
+
         # Check auth token requirements
         if self.enable_token_auth and not self.auth_token_secret:
             raise ValueError(
