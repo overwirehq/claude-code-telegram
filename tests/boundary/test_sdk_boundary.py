@@ -254,10 +254,6 @@ async def test_scoped_rule_cannot_skip_the_file_boundary(
     assert not decision.permitted
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#221: a tool left out of CLAUDE_ALLOWED_TOOLS is still allowed",
-)
 async def test_unlisted_tool_is_blocked(fake_cli: FakeCLI, project_dir: Path) -> None:
     fake_cli.script(
         scripted(tool_use("WebFetch", {"url": "https://example.com"}), result())
@@ -288,6 +284,22 @@ async def test_listed_tool_still_runs_when_the_allowlist_is_enforced(
 
     assert fake_cli.last.decision_for("Read").permitted
     assert fake_cli.last.decision_for("Glob").permitted
+
+
+async def test_exit_plan_mode_is_not_blocked_by_the_allowlist(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """A plan-mode run must be able to submit its plan even though
+    ExitPlanMode is not on the (default or custom) allowlist."""
+    fake_cli.script(scripted(tool_use("ExitPlanMode", {"plan": "1. do it"}), result()))
+
+    await make_manager(project_dir, claude_allowed_tools=["Read"]).execute_command(
+        "plan it", project_dir
+    )
+
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.outcome != "denied_by_hook"
+    assert decision.permitted
 
 
 # --------------------------------------------------------------------------
