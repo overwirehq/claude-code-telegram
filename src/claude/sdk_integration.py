@@ -300,6 +300,14 @@ _TOOL_ALIASES = {"Agent": "Task", "Task": "Agent"}
 
 _MCP_PREFIX = "mcp__"
 
+# Tools the allowlist hook never denies: entering and leaving plan mode.
+# Neither gives Claude anything it could not do before -- plan mode only
+# restricts it -- and denying ExitPlanMode would strand a /plan run (or a
+# session that entered plan mode) with no way to submit its plan. Operators
+# should not have to list them for plan mode to work. ExitPlanMode is
+# decided in can_use_tool, never by allow rule.
+ALLOWLIST_EXEMPT_TOOLS = frozenset({"EnterPlanMode", "ExitPlanMode"})
+
 
 def _mcp_tool_prefix(server_name: str) -> str:
     """Return the ``mcp__<server>__`` prefix the CLI gives a server's tools.
@@ -321,9 +329,10 @@ def _make_tool_allowlist(
     name: the hook runs before the CLI's allow rules and cannot evaluate the
     scope, so calls outside it are left to the CLI and can_use_tool. Every
     tool of a configured MCP server (``mcp_server_names``) is allowed, since
-    MCP tool names are never listed in CLAUDE_ALLOWED_TOOLS. See issue #221.
+    MCP tool names are never listed in CLAUDE_ALLOWED_TOOLS. Tools in
+    ``ALLOWLIST_EXEMPT_TOOLS`` are always allowed. See issue #221.
     """
-    names = set()
+    names = set(ALLOWLIST_EXEMPT_TOOLS)
     prefixes = [_mcp_tool_prefix(server) for server in mcp_server_names]
     for entry in allowed_tools:
         entry = _allow_rule_tool(entry)

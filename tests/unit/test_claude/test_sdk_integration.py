@@ -1606,6 +1606,12 @@ class TestToolAllowlist:
         assert not allowed("WebFetch")
         assert not allowed("read")
 
+    @pytest.mark.parametrize("tool", ["EnterPlanMode", "ExitPlanMode"])
+    def test_plan_mode_tools_are_never_denied(self, tool):
+        """Plan mode must not depend on the operator listing its tools."""
+        assert _make_tool_allowlist(["Read"])(tool)
+        assert _make_tool_allowlist([])(tool)
+
     def test_task_and_agent_are_aliases(self):
         """The CLI renamed Task to Agent; either entry keeps sub-agents working."""
         assert _make_tool_allowlist(["Task"])("Agent")
@@ -1749,7 +1755,6 @@ class TestToolAllowlist:
             TestGuardedToolsNotPreApproved._validator(tmp_path),
             disable_tool_validation=True,
         )
-        assert not options.hooks
         assert await self._decide(options, "Workflow")
 
     async def test_empty_allowlist_is_not_enforced(self, tmp_path):

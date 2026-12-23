@@ -286,6 +286,22 @@ async def test_listed_tool_still_runs_when_the_allowlist_is_enforced(
     assert fake_cli.last.decision_for("Glob").permitted
 
 
+async def test_exit_plan_mode_is_not_blocked_by_the_allowlist(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """A plan-mode run must be able to submit its plan even though
+    ExitPlanMode is not on the (default or custom) allowlist."""
+    fake_cli.script(scripted(tool_use("ExitPlanMode", {"plan": "1. do it"}), result()))
+
+    await make_manager(project_dir, claude_allowed_tools=["Read"]).execute_command(
+        "plan it", project_dir
+    )
+
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.outcome != "denied_by_hook"
+    assert decision.permitted
+
+
 # --------------------------------------------------------------------------
 # Interactive approval (#217)
 # --------------------------------------------------------------------------
