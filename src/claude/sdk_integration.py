@@ -343,9 +343,7 @@ PLAN_APPROVED_MODE: PermissionMode = "default"
 # would allow any path inside the approved directory -- so a Write before
 # ExitPlanMode would land. _make_plan_mode_hook denies them while the CLI
 # reports permission_mode "plan".
-PLAN_BLOCKED_TOOLS = frozenset(
-    {"Write", "Edit", "MultiEdit", "NotebookEdit", "create_file", "edit_file"}
-)
+PLAN_BLOCKED_TOOLS = EDIT_TOOLS
 
 PLAN_MODE_EDIT_MSG = (
     "Plan mode is read-only: do not change files until the plan is approved. "
@@ -643,6 +641,7 @@ def _make_can_use_tool_callback(
     plan_callback: Optional[PlanCallback] = None,
     accept_edits: bool = False,
     plan_approved_mode: PermissionMode = PLAN_APPROVED_MODE,
+    starts_in_plan_mode: bool = False,
 ) -> Any:
     """Create a can_use_tool callback for SDK-level tool permission validation.
 
@@ -664,8 +663,13 @@ def _make_can_use_tool_callback(
     ``accept_edits`` is the bot's acceptEdits mode: ``EDIT_TOOLS`` skip the
     interactive approval prompt, after the same path check as always. It is
     done here rather than with the CLI's acceptEdits mode, which approves
-    edits without asking this callback at all.
+    edits without asking this callback at all. A run that
+    ``starts_in_plan_mode`` (``/plan`` in an acceptEdits conversation) only
+    gets it once its plan is approved; until then the plan-mode hook refuses
+    edits anyway, and this keeps the prompt from being skipped should one
+    get through.
     """
+    plan_pending = starts_in_plan_mode
 
     async def can_use_tool(
         tool_name: str,
@@ -677,9 +681,13 @@ def _make_can_use_tool_callback(
         if tool_name == ASK_USER_QUESTION_TOOL:
             return await _answer_questions(tool_input, question_callback, wait_clock)
         if tool_name == EXIT_PLAN_MODE_TOOL:
-            return await _review_plan(
+            nonlocal plan_pending
+            verdict = await _review_plan(
                 tool_input, plan_callback, wait_clock, plan_approved_mode
             )
+            if isinstance(verdict, PermissionResultAllow):
+                plan_pending = False
+            return verdict
 
         # File path validation
         if security_validator is not None and tool_name in FILE_TOOLS:
@@ -726,7 +734,7 @@ def _make_can_use_tool_callback(
         if (
             approval_callback is not None
             and tool_name in approval_tool_names
-            and not (accept_edits and tool_name in EDIT_TOOLS)
+            and not (accept_edits and not plan_pending and tool_name in EDIT_TOOLS)
         ):
             async with wait_clock.waiting() if wait_clock else contextlib.nullcontext():
                 approved = await approval_callback(tool_name, tool_input)
@@ -995,6 +1003,7 @@ class ClaudeSDKManager:
                     plan_callback=plan_callback,
                     accept_edits=accept_edits,
                     plan_approved_mode=approved_mode,
+                    starts_in_plan_mode=permission_mode == "plan",
                 )
 
             # Resume previous session if we have a session_id

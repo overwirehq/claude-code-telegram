@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
+from claude_agent_sdk import ToolPermissionContext
 
 from src.claude.exceptions import ClaudeMCPError, ClaudeTimeoutError
 from src.claude.sdk_integration import (
@@ -30,6 +31,7 @@ from src.claude.sdk_integration import (
     TASK_STOPPED_MSG,
     PlanDecision,
     StreamUpdate,
+    _make_can_use_tool_callback,
 )
 from tests.boundary.conftest import make_manager
 from tests.harness.fake_cli import (
@@ -946,6 +948,72 @@ async def test_accept_edits_skips_the_prompt_for_edits_only(
     decisions = fake_cli.last.decisions
     assert all(d.asked_sdk for d in decisions)
     assert [d.permitted for d in decisions] == [True, True, False, True]
+
+
+async def test_accept_edits_takes_effect_only_after_the_plan_is_approved(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """/plan in an acceptEdits conversation: an edit before approval is
+    refused outright, and the approval prompt is skipped only after it."""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    fake_cli.script(
+        scripted(
+            tool_use("Write", {"file_path": "a.py", "content": ""}, tool_id="t1"),
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="t2"),
+            tool_use("Write", {"file_path": "b.py", "content": ""}, tool_id="t3"),
+            result(),
+        )
+    )
+
+    await _approval_manager(project_dir).execute_command(
+        "go",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve")),
+        approval_callback=approval,
+        accept_edits=True,
+    )
+
+    early, late = [d for d in fake_cli.last.decisions if d.tool_name == "Write"]
+    assert early.outcome == "denied_by_hook"
+    assert late.asked_sdk and late.permitted
+    assert asked == []
+
+
+async def test_accept_edits_waits_for_plan_approval_in_the_callback(
+    project_dir: Path,
+) -> None:
+    """Behind the hook, can_use_tool itself does not skip the prompt for an
+    edit while a /plan run's plan is still pending."""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    can_use_tool = _make_can_use_tool_callback(
+        security_validator=None,
+        working_directory=project_dir,
+        approved_directory=project_dir,
+        approval_callback=approval,
+        approval_tool_names=frozenset({"Write"}),
+        plan_callback=_verdict(PlanDecision("approve")),
+        accept_edits=True,
+        starts_in_plan_mode=True,
+    )
+    write = {"file_path": "a.py", "content": ""}
+    context = ToolPermissionContext()
+
+    await can_use_tool("Write", write, context)
+    assert asked == ["Write"]
+    await can_use_tool("ExitPlanMode", {"plan": _PLAN}, context)
+    await can_use_tool("Write", write, context)
+    assert asked == ["Write"]
 
 
 @pytest.mark.parametrize("mode", ["acceptEdits", "auto", "bypassPermissions"])
