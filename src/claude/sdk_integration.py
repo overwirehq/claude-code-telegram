@@ -1,6 +1,7 @@
 """Claude Code Python SDK integration."""
 
 import asyncio
+import contextlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import (
     Dict,
     FrozenSet,
     List,
+    Literal,
     Optional,
 )
 
@@ -25,9 +27,15 @@ from claude_agent_sdk import (
     CLIJSONDecodeError,
     CLINotFoundError,
     EffortLevel,
+    HookContext,
+    HookInput,
+    HookJSONOutput,
+    HookMatcher,
     Message,
+    PermissionMode,
     PermissionResultAllow,
     PermissionResultDeny,
+    PermissionUpdate,
     ProcessError,
     ResultMessage,
     TextBlock,
@@ -287,6 +295,310 @@ GUARDED_TOOLS = FILE_TOOLS | BASH_TOOLS
 # Keys under which the guarded file tools pass their target path.
 _FILE_PATH_KEYS = ("file_path", "path", "notebook_path")
 
+# The tool Claude uses to ask the user clarifying questions. Like the guarded
+# tools it must reach can_use_tool -- that is where the answers are supplied,
+# as ``updated_input`` -- so it is kept out of ``allowed_tools`` too.
+ASK_USER_QUESTION_TOOL = "AskUserQuestion"
+
+# Asks the user a list of AskUserQuestion questions. Returns the answers,
+# keyed by question text (multi-select answers comma-separated, as the CLI
+# expects), or None when the user declined or did not answer in time.
+QuestionCallback = Callable[[List[Dict[str, Any]]], Awaitable[Optional[Dict[str, str]]]]
+
+# Tool results Claude sees when its questions go unanswered. They tell it to
+# carry on rather than ask again.
+QUESTION_NO_USER_MSG = (
+    "No user is available to answer questions in this session. Do not ask "
+    "again; proceed with your best judgment and state the assumptions you made."
+)
+QUESTION_UNANSWERED_MSG = (
+    "The user did not answer. Do not ask again; proceed with your best "
+    "judgment and state the assumptions you made."
+)
+
+
+# The tool Claude calls in plan mode to submit its plan for approval. Like
+# AskUserQuestion it is resolved inside can_use_tool, so it is kept out of
+# ``allowed_tools`` whenever that callback is wired.
+EXIT_PLAN_MODE_TOOL = "ExitPlanMode"
+
+# Tools whose outcome the user decides inside can_use_tool.
+INTERACTIVE_TOOLS = frozenset({ASK_USER_QUESTION_TOOL, EXIT_PLAN_MODE_TOOL})
+
+# Mode a run switches to once its plan is approved. Not acceptEdits: that
+# would let the CLI auto-approve edits without consulting can_use_tool, and
+# with it the APPROVED_DIRECTORY check and any interactive approval prompt.
+# In "default" mode every guarded tool still goes through the callback.
+PLAN_APPROVED_MODE: PermissionMode = "default"
+
+# Tools that change files. Plan mode is read-only until the plan is approved,
+# but the CLI still sends these to can_use_tool there, and the callback
+# would allow any path inside the approved directory -- so a Write before
+# ExitPlanMode would land. _make_plan_mode_hook denies them while the CLI
+# reports permission_mode "plan".
+PLAN_BLOCKED_TOOLS = frozenset(
+    {"Write", "Edit", "MultiEdit", "NotebookEdit", "create_file", "edit_file"}
+)
+
+PLAN_MODE_EDIT_MSG = (
+    "Plan mode is read-only: do not change files until the plan is approved. "
+    "Write the plan to the plan file and call ExitPlanMode to submit it."
+)
+
+# Cap on a plan read back from the CLI's plan file.
+_MAX_PLAN_CHARS = 100_000
+
+# Claude sometimes calls ExitPlanMode before writing its plan file, so the
+# CLI has no plan to pass on. That is bounced straight back rather than
+# asking the user to approve an empty plan.
+PLAN_MISSING_MSG = (
+    "ExitPlanMode was called without a plan: no plan text was found. Write "
+    "the full plan to the plan file first, then call ExitPlanMode again."
+)
+
+PLAN_REJECTED_MSG = (
+    "The user rejected this plan. Stop here: make no changes and do not "
+    "submit another plan."
+)
+
+
+@dataclass
+class PlanDecision:
+    """The user's verdict on a plan Claude submitted with ExitPlanMode."""
+
+    action: Literal["approve", "revise", "cancel"]
+    feedback: str = ""
+
+
+# Shows the user a plan and returns their verdict, or None when they did not
+# respond in time (treated as cancel).
+PlanCallback = Callable[[str], Awaitable[Optional[PlanDecision]]]
+
+
+def _plan_text(tool_input: Dict[str, Any]) -> str:
+    """Return the plan an ExitPlanMode call submits.
+
+    The CLI reads the plan file Claude wrote and injects its content as
+    ``plan`` (with ``planFilePath``). Fall back to reading that file only if
+    it is a Markdown file in Claude Code's plans directory, never an
+    arbitrary path.
+    """
+    plan = tool_input.get("plan")
+    if isinstance(plan, str) and plan.strip():
+        return plan[:_MAX_PLAN_CHARS]
+    path = tool_input.get("planFilePath")
+    if not isinstance(path, str) or not path:
+        return ""
+    try:
+        resolved = Path(path).resolve()
+        plans_dir = (Path.home() / ".claude" / "plans").resolve()
+        if resolved.suffix != ".md" or plans_dir not in resolved.parents:
+            logger.warning("Ignoring plan file outside the plans directory")
+            return ""
+        return resolved.read_text(encoding="utf-8")[:_MAX_PLAN_CHARS]
+    except OSError as exc:
+        logger.warning("Could not read plan file", error=str(exc))
+        return ""
+
+
+async def _review_plan(
+    tool_input: Dict[str, Any],
+    plan_callback: Optional[PlanCallback],
+    clock: Optional["UserWaitClock"],
+) -> Any:
+    """Resolve an ExitPlanMode call through ``plan_callback``.
+
+    Approve allows the call and switches the session to
+    ``PLAN_APPROVED_MODE``, so Claude carries the plan out in the same run.
+    Revise denies it with the user's feedback, which the CLI tells Claude to
+    act on before calling ExitPlanMode again. Cancel, no answer, or a failed
+    prompt deny it and interrupt the run: an unreviewed plan is never built.
+    A call with no plan text is sent back to Claude without asking the user.
+    Runs without a callback have nobody to ask and keep the CLI's own
+    behaviour (allowed).
+    """
+    if plan_callback is None:
+        return PermissionResultAllow()
+
+    plan = _plan_text(tool_input)
+    if not plan.strip():
+        logger.info("ExitPlanMode without a plan, sent back to Claude")
+        return PermissionResultDeny(message=PLAN_MISSING_MSG)
+
+    try:
+        async with clock.waiting() if clock else contextlib.nullcontext():
+            decision = await plan_callback(plan)
+    except Exception:
+        logger.exception("Plan approval prompt failed")
+        decision = None
+
+    if decision is not None and decision.action == "approve":
+        logger.info("Plan approved", next_mode=PLAN_APPROVED_MODE)
+        return PermissionResultAllow(
+            updated_permissions=[
+                PermissionUpdate(
+                    type="setMode", mode=PLAN_APPROVED_MODE, destination="session"
+                )
+            ]
+        )
+    if decision is not None and decision.action == "revise" and decision.feedback:
+        logger.info("Plan sent back for revision")
+        return PermissionResultDeny(
+            message=(
+                "The user reviewed the plan and asked for changes:\n\n"
+                f"{decision.feedback}\n\n"
+                "Revise the plan accordingly and call ExitPlanMode again. "
+                "Do not make any changes until the revised plan is approved."
+            )
+        )
+    logger.info("Plan rejected", answered=decision is not None)
+    return PermissionResultDeny(message=PLAN_REJECTED_MSG, interrupt=True)
+
+
+def _make_plan_mode_hook() -> Any:
+    """Create a PreToolUse hook that keeps plan mode read-only.
+
+    The permission mode comes from the CLI's own hook input, so it covers a
+    run started with ``permission_mode="plan"`` and plan mode Claude enters
+    by itself with EnterPlanMode (which never reaches can_use_tool). The CLI
+    reports "default" once the plan is approved, and edits go through again.
+    Claude Code's internal paths, such as the plan file in
+    ``~/.claude/plans/``, stay writable.
+    """
+
+    async def pre_tool_use(
+        input_data: HookInput,
+        tool_use_id: Optional[str],
+        context: HookContext,
+    ) -> HookJSONOutput:
+        if (
+            input_data["hook_event_name"] != "PreToolUse"
+            or input_data.get("permission_mode") != "plan"
+            or input_data["tool_name"] not in PLAN_BLOCKED_TOOLS
+        ):
+            return {}
+        tool_input = input_data["tool_input"]
+        file_path = next(
+            (tool_input.get(key) for key in _FILE_PATH_KEYS if tool_input.get(key)),
+            None,
+        )
+        if file_path and _is_claude_internal_path(str(file_path)):
+            return {}
+        logger.info(
+            "Denied edit in plan mode",
+            tool_name=input_data["tool_name"],
+            file_path=file_path,
+        )
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": PLAN_MODE_EDIT_MSG,
+            }
+        }
+
+    return pre_tool_use
+
+
+class UserWaitClock:
+    """Measures how long a run has spent waiting on the user.
+
+    The run timeout guards against a stuck CLI, not a slow human: a question
+    or approval prompt left open for a few minutes must not use up the
+    budget of the run that is waiting for it. ``execute_command`` subtracts
+    the time spent inside ``waiting()`` from the elapsed time it compares
+    with ``claude_timeout_seconds``.
+    """
+
+    def __init__(self) -> None:
+        self._paused = 0.0
+        self._waiters = 0
+        self._since = 0.0
+
+    @staticmethod
+    def _now() -> float:
+        return asyncio.get_running_loop().time()
+
+    @contextlib.asynccontextmanager
+    async def waiting(self) -> AsyncIterator[None]:
+        if self._waiters == 0:
+            self._since = self._now()
+        self._waiters += 1
+        try:
+            yield
+        finally:
+            self._waiters -= 1
+            if self._waiters == 0:
+                self._paused += self._now() - self._since
+
+    @property
+    def is_waiting(self) -> bool:
+        return self._waiters > 0
+
+    def paused_seconds(self) -> float:
+        """Total time spent waiting, including a wait still in progress."""
+        if self._waiters:
+            return self._paused + (self._now() - self._since)
+        return self._paused
+
+
+async def _wait_with_user_pauses(
+    task: "asyncio.Future[Any]", timeout: float, clock: UserWaitClock
+) -> None:
+    """Wait for ``task``, timing out after ``timeout`` seconds of run time.
+
+    Time ``clock`` records as spent waiting on the user does not count.
+    Raises ``asyncio.TimeoutError`` like ``asyncio.wait_for``, without
+    cancelling ``task``.
+    """
+    start = asyncio.get_running_loop().time()
+    while True:
+        elapsed = asyncio.get_running_loop().time() - start - clock.paused_seconds()
+        remaining = timeout - elapsed
+        if remaining <= 0 and not clock.is_waiting:
+            raise asyncio.TimeoutError
+        # While the user is being waited on the budget is frozen; poll until
+        # the wait ends rather than sleeping past it.
+        done, _ = await asyncio.wait({task}, timeout=max(remaining, 1.0))
+        if done:
+            task.result()
+            return
+
+
+async def _answer_questions(
+    tool_input: Dict[str, Any],
+    question_callback: Optional[QuestionCallback],
+    clock: Optional[UserWaitClock],
+) -> Any:
+    """Resolve an AskUserQuestion call through ``question_callback``.
+
+    The SDK's documented mechanism: allow the call with ``updated_input``
+    holding the original ``questions`` plus an ``answers`` map, and the CLI
+    returns those answers to Claude as the tool result.
+    """
+    questions = tool_input.get("questions")
+    if (
+        question_callback is None
+        or not isinstance(questions, list)
+        or not questions
+        or not all(isinstance(q, dict) and q.get("question") for q in questions)
+    ):
+        return PermissionResultDeny(message=QUESTION_NO_USER_MSG)
+
+    try:
+        async with clock.waiting() if clock else contextlib.nullcontext():
+            answers = await question_callback(questions)
+    except Exception:
+        logger.exception("AskUserQuestion prompt failed")
+        return PermissionResultDeny(message=QUESTION_NO_USER_MSG)
+
+    if not answers:
+        logger.info("AskUserQuestion went unanswered")
+        return PermissionResultDeny(message=QUESTION_UNANSWERED_MSG)
+
+    logger.info("AskUserQuestion answered", question_count=len(answers))
+    return PermissionResultAllow(updated_input={**tool_input, "answers": answers})
+
 
 def _allow_rule_tool(rule: str) -> str:
     """Return the tool an allow rule applies to.
@@ -299,13 +611,16 @@ def _allow_rule_tool(rule: str) -> str:
 
 
 def _make_can_use_tool_callback(
-    security_validator: SecurityValidator,
+    security_validator: Optional[SecurityValidator],
     working_directory: Path,
     approved_directory: Path,
     approval_callback: Optional[
         Callable[[str, Dict[str, Any]], Awaitable[bool]]
     ] = None,
     approval_tool_names: FrozenSet[str] = frozenset(),
+    question_callback: Optional[QuestionCallback] = None,
+    wait_clock: Optional[UserWaitClock] = None,
+    plan_callback: Optional[PlanCallback] = None,
 ) -> Any:
     """Create a can_use_tool callback for SDK-level tool permission validation.
 
@@ -314,6 +629,14 @@ def _make_can_use_tool_callback(
     If `approval_callback` is set, tools in `approval_tool_names` additionally
     require interactive human approval (e.g. via a Telegram Allow/Deny prompt)
     after the static checks pass.
+
+    ``AskUserQuestion`` calls are answered through ``question_callback``, or
+    denied with a "proceed without asking" message when there is none (a
+    webhook or scheduled run has nobody to ask). Time spent waiting on the
+    user is recorded on ``wait_clock`` so it does not count toward the run
+    timeout. Without a ``security_validator`` the boundary checks are
+    skipped. ``ExitPlanMode`` calls are reviewed through ``plan_callback``
+    (see ``_review_plan``).
     """
 
     async def can_use_tool(
@@ -323,8 +646,13 @@ def _make_can_use_tool_callback(
     ) -> Any:
         logger.debug("can_use_tool consulted", tool_name=tool_name)
 
+        if tool_name == ASK_USER_QUESTION_TOOL:
+            return await _answer_questions(tool_input, question_callback, wait_clock)
+        if tool_name == EXIT_PLAN_MODE_TOOL:
+            return await _review_plan(tool_input, plan_callback, wait_clock)
+
         # File path validation
-        if tool_name in FILE_TOOLS:
+        if security_validator is not None and tool_name in FILE_TOOLS:
             file_path = next(
                 (tool_input.get(key) for key in _FILE_PATH_KEYS if tool_input.get(key)),
                 None,
@@ -347,7 +675,7 @@ def _make_can_use_tool_callback(
                     return PermissionResultDeny(message=error or "Invalid file path")
 
         # Bash directory boundary validation
-        if tool_name in BASH_TOOLS:
+        if security_validator is not None and tool_name in BASH_TOOLS:
             command = tool_input.get("command", "")
             if command:
                 valid, error = check_bash_directory_boundary(
@@ -366,7 +694,8 @@ def _make_can_use_tool_callback(
 
         # Interactive human-in-the-loop approval for configured tools
         if approval_callback is not None and tool_name in approval_tool_names:
-            approved = await approval_callback(tool_name, tool_input)
+            async with wait_clock.waiting() if wait_clock else contextlib.nullcontext():
+                approved = await approval_callback(tool_name, tool_input)
             if not approved:
                 logger.info(
                     "can_use_tool denied by interactive approval",
@@ -422,8 +751,17 @@ class ClaudeSDKManager:
             Callable[[str, Dict[str, Any]], Awaitable[bool]]
         ] = None,
         effort: Optional[EffortLevel] = None,
+        question_callback: Optional[QuestionCallback] = None,
+        plan_callback: Optional[PlanCallback] = None,
+        permission_mode: Optional[PermissionMode] = None,
     ) -> ClaudeResponse:
-        """Execute Claude Code command via SDK."""
+        """Execute Claude Code command via SDK.
+
+        ``question_callback`` answers Claude's ``AskUserQuestion`` calls; runs
+        without one (webhooks, scheduled jobs) tell Claude nobody can answer.
+        ``plan_callback`` reviews the plan a ``permission_mode="plan"`` run
+        (or one where Claude entered plan mode itself) submits.
+        """
         start_time = asyncio.get_event_loop().time()
 
         logger.info(
@@ -499,6 +837,14 @@ class ClaudeSDKManager:
                 )
 
             tools_to_strip: FrozenSet[str] = approval_tool_names_set
+            # AskUserQuestion and ExitPlanMode are decided inside
+            # can_use_tool, so whenever that callback is wired they must not
+            # be pre-approved: an allowed call would skip the user.
+            callback_wired = bool(
+                self.security_validator or question_callback or plan_callback
+            )
+            if callback_wired:
+                tools_to_strip = tools_to_strip | INTERACTIVE_TOOLS
             if boundary_checks_active:
                 tools_to_strip = tools_to_strip | GUARDED_TOOLS
 
@@ -546,10 +892,19 @@ class ClaudeSDKManager:
                     ),
                     "excludedCommands": self.config.sandbox_excluded_commands or [],
                 },
+                permission_mode=permission_mode,
                 system_prompt=base_prompt,
                 setting_sources=["project"],
                 stderr=_stderr_callback,
             )
+
+            # Plan mode stays read-only until the plan is approved, whatever
+            # the CLI sends to can_use_tool meanwhile.
+            plan_mode_hook = HookMatcher(
+                matcher="|".join(sorted(PLAN_BLOCKED_TOOLS)),
+                hooks=[_make_plan_mode_hook()],
+            )
+            options.hooks = {"PreToolUse": [plan_mode_hook]}
 
             # Pass MCP server configuration if enabled
             if self.config.enable_mcp and self.config.mcp_config_path:
@@ -559,8 +914,10 @@ class ClaudeSDKManager:
                     mcp_config_path=str(self.config.mcp_config_path),
                 )
 
-            # Wire can_use_tool callback for preventive tool validation
-            if self.security_validator:
+            # Wire can_use_tool callback for preventive tool validation and
+            # for answering AskUserQuestion
+            wait_clock = UserWaitClock()
+            if callback_wired:
                 options.can_use_tool = _make_can_use_tool_callback(
                     security_validator=self.security_validator,
                     working_directory=working_directory,
@@ -571,6 +928,9 @@ class ClaudeSDKManager:
                         else None
                     ),
                     approval_tool_names=approval_tool_names_set,
+                    question_callback=question_callback,
+                    wait_clock=wait_clock,
+                    plan_callback=plan_callback,
                 )
 
             # Resume previous session if we have a session_id
@@ -692,9 +1052,10 @@ class ClaudeSDKManager:
                 # Note: asyncio.TimeoutError is intentionally NOT retried —
                 # it reflects a user-configured hard limit.
                 try:
-                    await asyncio.wait_for(
-                        asyncio.shield(run_task),
+                    await _wait_with_user_pauses(
+                        run_task,
                         timeout=self.config.claude_timeout_seconds,
+                        clock=wait_clock,
                     )
                     break  # success — exit retry loop
                 except asyncio.CancelledError:

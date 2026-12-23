@@ -6,6 +6,7 @@ delegates to existing full-featured handlers.
 """
 
 import asyncio
+import functools
 import re
 import time
 import uuid
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import structlog
+from claude_agent_sdk import PermissionMode
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -30,10 +32,11 @@ from telegram.ext import (
     filters,
 )
 
-from ..claude.sdk_integration import StreamUpdate
+from ..claude.sdk_integration import PlanCallback, QuestionCallback, StreamUpdate
 from ..config.settings import Settings
 from ..projects import PrivateTopicsUnavailableError
 from .commands import effort_command, restart_command, sync_threads
+from .question_prompts import QuestionPrompter
 from .utils.draft_streamer import DraftStreamer, generate_draft_id
 from .utils.effort import EFFORT_LEVELS, EFFORT_STATE_KEY, get_effort
 from .utils.error_messages import _format_error_message
@@ -115,6 +118,8 @@ _TOOL_ICONS: Dict[str, str] = {
     "NotebookEdit": "\U0001f4d3",
     "TodoRead": "\u2611\ufe0f",
     "TodoWrite": "\u2611\ufe0f",
+    "AskUserQuestion": "\u2753",
+    "ExitPlanMode": "\U0001f4cb",
 }
 
 
@@ -149,7 +154,15 @@ class MessageOrchestrator:
         self.deps = deps
         self._active_requests: Dict[int, ActiveRequest] = {}
         self._pending_tool_approvals: Dict[str, PendingToolApproval] = {}
+        self.questions = QuestionPrompter(
+            timeout_seconds=settings.ask_user_question_timeout_seconds,
+            plan_timeout_seconds=settings.plan_approval_timeout_seconds,
+        )
         self._known_commands: frozenset[str] = frozenset()
+        # The update processor's sequential lock (see core.py): one regular
+        # update at a time. A typed answer skips it, so one that finds its
+        # question already closed takes it here before starting a run.
+        self.sequential_lock = asyncio.Lock()
 
     def _inject_deps(self, handler: Callable) -> Callable:  # type: ignore[type-arg]
         """Wrap handler to inject dependencies into context.bot_data."""
@@ -346,6 +359,7 @@ class MessageOrchestrator:
             ("status", self.agentic_status),
             ("verbose", self.agentic_verbose),
             ("effort", effort_command),
+            ("plan", self.agentic_plan),
             ("repo", self.agentic_repo),
             ("restart", restart_command),
         ]
@@ -405,6 +419,14 @@ class MessageOrchestrator:
             CallbackQueryHandler(
                 self._inject_deps(self._handle_stop_callback),
                 pattern=r"^stop:",
+            )
+        )
+
+        # AskUserQuestion answer buttons
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self.questions.handle_callback),
+                pattern=r"^askq:",
             )
         )
 
@@ -489,6 +511,7 @@ class MessageOrchestrator:
                 BotCommand("status", "Show session status"),
                 BotCommand("verbose", "Set output verbosity (0/1/2)"),
                 BotCommand("effort", "Set Claude reasoning effort"),
+                BotCommand("plan", "Plan a task, then approve it"),
                 BotCommand("repo", "List repos / switch workspace"),
                 BotCommand("restart", "Restart the bot"),
             ]
@@ -989,16 +1012,71 @@ class MessageOrchestrator:
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         """Direct Claude passthrough. Simple progress. No suggestions."""
-        user_id = update.effective_user.id
+        # A message sent while Claude is waiting on a question answers it.
+        skipped_lock = self.questions.holds_claim(update)
+        if self.questions.take_answer(update):
+            return
+        if skipped_lock:
+            # It arrived as an answer and skipped the sequential lock, but the
+            # question closed first (timeout, Stop, a button). As a new
+            # prompt it has to queue like any other message.
+            async with self.sequential_lock:
+                await self._agentic_text_run(update, context)
+            return
+        await self._agentic_text_run(update, context)
+
+    async def _agentic_text_run(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Send ``update``'s text to Claude as a new prompt."""
+
         # Include reply/quote context so Claude sees the fragment the user is
         # responding to, not just their new text.
         message_text = build_user_prompt(update.message)
 
+        assert update.effective_user is not None
         logger.info(
             "Agentic text message",
-            user_id=user_id,
+            user_id=update.effective_user.id,
             message_length=len(message_text),
         )
+        await self._run_agentic_prompt(update, context, message_text)
+
+    async def agentic_plan(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/plan <task>: plan read-only first, then build once approved."""
+        assert update.message is not None and update.effective_user is not None
+        task = " ".join(context.args or []).strip()
+        if not task:
+            await update.message.reply_text(
+                "Usage: <code>/plan &lt;task&gt;</code>\n\n"
+                "Claude explores the code without changing anything and "
+                "sends you a plan. Approve it to let Claude carry it out, "
+                "or reply with what to change.",
+                parse_mode="HTML",
+            )
+            return
+
+        logger.info(
+            "Agentic plan request",
+            user_id=update.effective_user.id,
+            task_length=len(task),
+        )
+        await self._run_agentic_prompt(
+            update, context, task, permission_mode="plan", audit_command="plan"
+        )
+
+    async def _run_agentic_prompt(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        message_text: str,
+        permission_mode: Optional[PermissionMode] = None,
+        audit_command: str = "text_message",
+    ) -> None:
+        """Run one prompt through Claude with progress, Stop and approvals."""
+        user_id = update.effective_user.id
 
         # Rate limit check
         rate_limiter = context.bot_data.get("rate_limiter")
@@ -1100,6 +1178,11 @@ class MessageOrchestrator:
                 interrupt_event=interrupt_event,
                 approval_callback=approval_cb,
                 effort=get_effort(context),
+                question_callback=self._question_callback(
+                    update, context, interrupt_event
+                ),
+                plan_callback=self._plan_callback(update, context, interrupt_event),
+                permission_mode=permission_mode,
             )
 
             # New session created successfully — clear the one-shot flag
@@ -1235,7 +1318,7 @@ class MessageOrchestrator:
         if audit_logger:
             await audit_logger.log_command(
                 user_id=user_id,
-                command="text_message",
+                command=audit_command,
                 args=[message_text[:100]],
                 success=success,
             )
@@ -1346,6 +1429,7 @@ class MessageOrchestrator:
                 on_stream=on_stream,
                 force_new=force_new,
                 effort=get_effort(context),
+                question_callback=self._question_callback(update, context),
             )
 
             if force_new:
@@ -1549,6 +1633,7 @@ class MessageOrchestrator:
                 force_new=force_new,
                 images=images,
                 effort=get_effort(context),
+                question_callback=self._question_callback(update, context),
             )
         finally:
             heartbeat.cancel()
@@ -1775,6 +1860,50 @@ class MessageOrchestrator:
             await active.progress_msg.edit_text("Stopping...", reply_markup=None)
         except Exception:
             pass
+
+    def _question_callback(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        interrupt_event: Optional[asyncio.Event] = None,
+    ) -> QuestionCallback:
+        """Route this run's AskUserQuestion calls to the user who sent it."""
+        user, chat, message = (
+            update.effective_user,
+            update.effective_chat,
+            update.effective_message,
+        )
+        assert user is not None and chat is not None and message is not None
+        return functools.partial(
+            self.questions.ask,
+            bot=context.bot,
+            user_id=user.id,
+            chat_id=chat.id,
+            message_thread_id=message.message_thread_id,
+            interrupt_event=interrupt_event,
+        )
+
+    def _plan_callback(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        interrupt_event: Optional[asyncio.Event] = None,
+    ) -> PlanCallback:
+        """Route this run's plan approvals to the user who sent it."""
+        user, chat, message = (
+            update.effective_user,
+            update.effective_chat,
+            update.effective_message,
+        )
+        assert user is not None and chat is not None and message is not None
+        return functools.partial(
+            self.questions.review_plan,
+            bot=context.bot,
+            user_id=user.id,
+            chat_id=chat.id,
+            message_thread_id=message.message_thread_id,
+            interrupt_event=interrupt_event,
+        )
 
     def _make_tool_approval_callback(
         self,

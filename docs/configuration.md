@@ -75,6 +75,41 @@ INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS=60
 INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION=deny
 ```
 
+#### Answering Claude's Questions
+
+When Claude calls `AskUserQuestion` during an agentic-mode run, each question
+is posted to the chat with one button per option ("Done" finishes a
+multi-select question). Sending a plain message while a question is open
+answers it in your own words, which is what the "Other…" button asks for.
+"Let Claude decide", the Stop button or the timeout leave the questions
+unanswered and Claude proceeds on its own judgment. Webhook and scheduled
+runs have nobody to ask, so Claude is told to proceed without asking.
+Time spent waiting for an answer, or for an Allow/Deny click, does not count
+toward `CLAUDE_TIMEOUT_SECONDS`.
+
+```bash
+# Seconds to wait for an answer to one question (default: 300)
+ASK_USER_QUESTION_TIMEOUT_SECONDS=300
+```
+
+#### Plan Mode
+
+`/plan <task>` runs Claude in plan mode: it explores read-only and submits a
+plan, which the bot posts in full with **Approve** and **Cancel** buttons.
+Approve lets Claude carry the plan out in the same run, with every usual
+check still applying (`APPROVED_DIRECTORY`, Bash boundary, interactive
+approval). Sending a message while the prompt is open sends the plan back
+with your feedback, and Claude revises it. Cancel, Stop or the timeout end
+the run with nothing changed. Claude can also switch to plan mode by itself
+during an ordinary message; its plan is reviewed the same way. Until a plan
+is approved the bot refuses file edits (`Write`, `Edit`, `MultiEdit`,
+`NotebookEdit`), whatever the model attempts.
+
+```bash
+# Seconds to wait for a verdict on a plan before cancelling it (default: 900)
+PLAN_APPROVAL_TIMEOUT_SECONDS=900
+```
+
 #### Claude Configuration
 
 ```bash
