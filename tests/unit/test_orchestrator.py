@@ -1184,3 +1184,87 @@ async def test_agentic_text_does_not_say_stopped_twice(agentic_settings, deps):
     assert "No final response. Tools used: Bash, Read" in body
     assert "turn limit reached after 10 turns" in body
     assert body.count("⚠️") == 1
+
+
+async def _run_text_with_grants(settings, deps, user_data, run_command):
+    settings.interactive_tool_approval = True
+    settings.interactive_tool_approval_tools = ["Write"]
+    # A prompt (no grant applied) times out at once and denies.
+    settings.interactive_tool_approval_timeout_seconds = 0
+    orchestrator = MessageOrchestrator(settings, deps)
+
+    storage = AsyncMock()
+    storage.tool_grants.get_rules = AsyncMock(return_value=["Write"])
+    storage.tool_grants.add_rules = AsyncMock()
+
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(side_effect=run_command)
+
+    update = MagicMock()
+    update.effective_user.id = 123
+    update.message.text = "edit the file"
+    update.message.message_id = 1
+    update.message.message_thread_id = None
+    update.message.chat.send_action = AsyncMock()
+    update.message.reply_text = AsyncMock(return_value=AsyncMock())
+
+    context = MagicMock()
+    context.user_data = user_data
+    context.bot = AsyncMock()
+    context.bot_data = {
+        "settings": settings,
+        "claude_integration": claude_integration,
+        "storage": storage,
+        "rate_limiter": None,
+        "audit_logger": None,
+    }
+
+    await orchestrator.agentic_text(update, context)
+    return storage, context
+
+
+async def test_agentic_text_applies_and_carries_session_grants(agentic_settings, deps):
+    """Stored grants for the resumed session skip the prompt, and the run's
+    grants are written under the session id the run ends with (a resume
+    that fell back to a fresh session keeps them)."""
+    outcome = {}
+
+    async def run_command(**kwargs):
+        outcome["approved"] = await kwargs["approval_callback"](
+            "Write", {"file_path": "a.py"}
+        )
+        response = MagicMock()
+        response.session_id = "s2"
+        response.content = "done"
+        response.tools_used = []
+        return response
+
+    storage, context = await _run_text_with_grants(
+        agentic_settings, deps, {"claude_session_id": "s1"}, run_command
+    )
+
+    assert outcome["approved"] is True
+    context.bot.send_message.assert_not_awaited()  # no approval prompt
+    storage.tool_grants.get_rules.assert_awaited_once_with("s1")
+    storage.tool_grants.add_rules.assert_awaited_once_with("s2", 123, ["Write"])
+
+
+async def test_agentic_text_new_session_starts_without_grants(agentic_settings, deps):
+    """After /new the previous session's grants are not loaded."""
+
+    async def run_command(**kwargs):
+        response = MagicMock()
+        response.session_id = "s2"
+        response.content = "done"
+        response.tools_used = []
+        return response
+
+    storage, _ = await _run_text_with_grants(
+        agentic_settings,
+        deps,
+        {"claude_session_id": "s1", "force_new_session": True},
+        run_command,
+    )
+
+    storage.tool_grants.get_rules.assert_not_awaited()
+    storage.tool_grants.add_rules.assert_not_awaited()

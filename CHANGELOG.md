@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **"Allow for this session" on tool-approval prompts** (roadmap 1.4): the Allow/Deny prompt gains a third button that allows the call and every later call like it for the rest of the Claude session. Non-shell tools are granted by name (`Write`); shell commands by their first word (`git …`), and only simple ones: a command with shell operators (`;`, `&&`, `|`, `$(…)`, redirects) is never covered and still prompts, and wrappers that run another command (`sudo`, `sh`, `env`, `xargs`…) get no session button. Grants are stored per Claude session in a new `session_tool_grants` table, so they survive a bot restart and `/new` starts without any. They are checked by the bot after `can_use_tool`'s path and Bash boundary checks, not handed to the CLI as allow rules (which would pre-approve the tool and skip those checks), so a grant only removes the prompt
+
 ## [1.9.0] - 2026-12-04
 
 Minor release: `/effort` and reply/quote context are new behaviour. It also

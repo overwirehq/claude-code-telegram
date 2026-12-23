@@ -103,6 +103,8 @@ The SDK consults this callback only when the Claude CLI sends a `can_use_tool` c
 
 Optional interactive approval layer: when `INTERACTIVE_TOOL_APPROVAL=true`, tool calls matching `INTERACTIVE_TOOL_APPROVAL_TOOLS` (default `Bash,Write,Edit`) additionally require the user to click Allow/Deny on a Telegram inline keyboard before executing, after the static checks above pass. If the user doesn't respond within `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS` (default 60), `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION` (default `deny`, fail closed; can be set to `allow`) decides the outcome. The SDK's `can_use_tool` hook is only consulted for tools *not* already present in `allowed_tools` (a listed tool is pre-approved by the CLI and never reaches the callback), so gated tools are automatically removed from the `allowed_tools` sent to the SDK while this is enabled.
 
+"Allow for this session" (roadmap 1.4) adds a third button to that prompt. The grant is kept by the bot (`src/bot/utils/tool_grants.py`, `session_tool_grants` table keyed by Claude session id) and checked inside the approval callback, never sent to the CLI as a `PermissionUpdate` allow rule: a CLI allow rule pre-approves the tool, so its later calls would skip `can_use_tool` and the boundary checks with it. Shell grants are by first word and match only commands without shell operators; command wrappers (`sudo`, `sh`, `env`, ...) are never granted. Grants are loaded for the resumed session and written under the session id the run ends with.
+
 Webhook authentication: GitHub HMAC-SHA256 signature verification, generic Bearer token for other providers, atomic deduplication via `webhook_events` table.
 
 ### Configuration

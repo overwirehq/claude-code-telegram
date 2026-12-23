@@ -24,6 +24,7 @@ from .repositories import (
     MessageRepository,
     ProjectThreadRepository,
     SessionRepository,
+    SessionToolGrantRepository,
     ToolUsageRepository,
     UserRepository,
 )
@@ -39,6 +40,7 @@ class Storage:
         self.db_manager = DatabaseManager(database_url)
         self.users = UserRepository(self.db_manager)
         self.sessions = SessionRepository(self.db_manager)
+        self.tool_grants = SessionToolGrantRepository(self.db_manager)
         self.project_threads = ProjectThreadRepository(self.db_manager)
         self.messages = MessageRepository(self.db_manager)
         self.tools = ToolUsageRepository(self.db_manager)
@@ -270,10 +272,15 @@ class Storage:
 
         # Cleanup old sessions
         sessions_cleaned = await self.sessions.cleanup_old_sessions(days)
+        grants_cleaned = await self.tool_grants.cleanup_inactive_grants()
 
-        logger.info("Data cleanup complete", sessions_cleaned=sessions_cleaned)
+        logger.info(
+            "Data cleanup complete",
+            sessions_cleaned=sessions_cleaned,
+            grants_cleaned=grants_cleaned,
+        )
 
-        return {"sessions_cleaned": sessions_cleaned}
+        return {"sessions_cleaned": sessions_cleaned, "grants_cleaned": grants_cleaned}
 
     async def get_user_dashboard(self, user_id: int) -> Dict[str, Any]:
         """Get comprehensive user dashboard data."""
