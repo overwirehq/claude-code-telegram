@@ -12,10 +12,9 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import structlog
-from claude_agent_sdk import PermissionMode
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -45,6 +44,18 @@ from .utils.image_extractor import (
     ImageAttachment,
     should_send_as_photo,
     validate_image_path,
+)
+from .utils.permission_mode import (
+    MODE_DESCRIPTIONS,
+    PERMISSION_MODE_STATE_KEY,
+    ConversationMode,
+    available_modes,
+    get_permission_mode,
+    parse_mode,
+    restore_permission_mode,
+    run_modes,
+    set_permission_mode,
+    stored_permission_mode,
 )
 from .utils.quote_prompt import build_user_prompt
 from .utils.working_directory import _update_working_directory_from_claude_response
@@ -267,6 +278,7 @@ class MessageOrchestrator:
             context.user_data[EFFORT_STATE_KEY] = effort
         else:
             context.user_data.pop(EFFORT_STATE_KEY, None)
+        restore_permission_mode(context, state.get(PERMISSION_MODE_STATE_KEY))
         context.user_data["_thread_context"] = {
             "chat_id": chat.id,
             "message_thread_id": message_thread_id,
@@ -296,6 +308,7 @@ class MessageOrchestrator:
             "current_directory": str(current_dir),
             "claude_session_id": context.user_data.get("claude_session_id"),
             EFFORT_STATE_KEY: get_effort(context),
+            PERMISSION_MODE_STATE_KEY: stored_permission_mode(context),
             "project_slug": thread_context["project_slug"],
         }
 
@@ -359,6 +372,7 @@ class MessageOrchestrator:
             ("status", self.agentic_status),
             ("verbose", self.agentic_verbose),
             ("effort", effort_command),
+            ("mode", self.agentic_mode_command),
             ("plan", self.agentic_plan),
             ("repo", self.agentic_repo),
             ("restart", restart_command),
@@ -438,6 +452,14 @@ class MessageOrchestrator:
             )
         )
 
+        # /mode picker buttons
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self._handle_mode_callback),
+                pattern=r"^mode:",
+            )
+        )
+
         # Only cd: callbacks (for project selection), scoped by pattern
         app.add_handler(
             CallbackQueryHandler(
@@ -511,6 +533,7 @@ class MessageOrchestrator:
                 BotCommand("status", "Show session status"),
                 BotCommand("verbose", "Set output verbosity (0/1/2)"),
                 BotCommand("effort", "Set Claude reasoning effort"),
+                BotCommand("mode", "Set the permission mode"),
                 BotCommand("plan", "Plan a task, then approve it"),
                 BotCommand("repo", "List repos / switch workspace"),
                 BotCommand("restart", "Restart the bot"),
@@ -591,7 +614,7 @@ class MessageOrchestrator:
             f"Hi {safe_name}! I'm your AI coding assistant.\n"
             f"Just tell me what you need — I can read, write, and run code.\n\n"
             f"Working in: {dir_display}\n"
-            f"Commands: /new (reset) · /status · /effort"
+            f"Commands: /new (reset) · /status · /effort · /mode"
             f"{sync_line}",
             parse_mode="HTML",
         )
@@ -618,6 +641,7 @@ class MessageOrchestrator:
         session_id = context.user_data.get("claude_session_id")
         session_status = "active" if session_id else "none"
         effort = get_effort(context) or "default"
+        mode = get_permission_mode(context, self.settings)
 
         # Cost info
         cost_str = ""
@@ -632,7 +656,8 @@ class MessageOrchestrator:
                 pass
 
         await update.message.reply_text(
-            f"📂 {dir_display} · Session: {session_status} · Effort: {effort}{cost_str}"
+            f"📂 {dir_display} · Session: {session_status} · Effort: {effort}"
+            f" · Mode: {mode}{cost_str}"
         )
 
     def _get_verbose_level(self, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -677,18 +702,32 @@ class MessageOrchestrator:
             parse_mode="HTML",
         )
 
+    @staticmethod
+    def _working_text(
+        mode: Optional[str] = None, elapsed: Optional[float] = None
+    ) -> str:
+        """Progress header. Names the permission mode unless it is default,
+        so the user can tell what will and will not ask first."""
+        text = "Working..."
+        if elapsed is not None:
+            text += f" ({elapsed:.0f}s)"
+        if mode and mode != "default":
+            text += f" · Mode: {mode}"
+        return text
+
     def _format_verbose_progress(
         self,
         activity_log: List[Dict[str, Any]],
         verbose_level: int,
         start_time: float,
+        mode: Optional[str] = None,
     ) -> str:
         """Build the progress message text based on activity so far."""
         if not activity_log:
-            return "Working..."
+            return self._working_text(mode)
 
         elapsed = time.time() - start_time
-        lines: List[str] = [f"Working... ({elapsed:.0f}s)\n"]
+        lines: List[str] = [self._working_text(mode, elapsed) + "\n"]
 
         for entry in activity_log[-15:]:  # Show last 15 entries max
             kind = entry.get("kind", "tool")
@@ -820,6 +859,7 @@ class MessageOrchestrator:
         approved_directory: Optional[Path] = None,
         draft_streamer: Optional[DraftStreamer] = None,
         interrupt_event: Optional[asyncio.Event] = None,
+        mode: Optional[str] = None,
     ) -> Optional[Callable[[StreamUpdate], Any]]:
         """Create a stream callback for verbose progress updates.
 
@@ -908,7 +948,7 @@ class MessageOrchestrator:
                 if (now - last_edit_time[0]) >= 2.0 and tool_log:
                     last_edit_time[0] = now
                     new_text = self._format_verbose_progress(
-                        tool_log, verbose_level, start_time
+                        tool_log, verbose_level, start_time, mode
                     )
                     try:
                         await progress_msg.edit_text(
@@ -1064,7 +1104,7 @@ class MessageOrchestrator:
             task_length=len(task),
         )
         await self._run_agentic_prompt(
-            update, context, task, permission_mode="plan", audit_command="plan"
+            update, context, task, plan_first=True, audit_command="plan"
         )
 
     async def _run_agentic_prompt(
@@ -1072,11 +1112,18 @@ class MessageOrchestrator:
         update: Update,
         context: ContextTypes.DEFAULT_TYPE,
         message_text: str,
-        permission_mode: Optional[PermissionMode] = None,
+        plan_first: bool = False,
         audit_command: str = "text_message",
     ) -> None:
-        """Run one prompt through Claude with progress, Stop and approvals."""
+        """Run one prompt through Claude with progress, Stop and approvals.
+
+        The conversation's permission mode (``/mode``) applies; ``plan_first``
+        (``/plan``) plans this one run first whatever the mode.
+        """
         user_id = update.effective_user.id
+        mode = get_permission_mode(context, self.settings)
+        modes = run_modes(mode, plan_first=plan_first)
+        shown_mode = "plan" if plan_first else mode
 
         # Rate limit check
         rate_limiter = context.bot_data.get("rate_limiter")
@@ -1097,7 +1144,7 @@ class MessageOrchestrator:
             [[InlineKeyboardButton("Stop", callback_data=f"stop:{user_id}")]]
         )
         progress_msg = await update.message.reply_text(
-            "Working...", reply_markup=stop_kb
+            self._working_text(shown_mode), reply_markup=stop_kb
         )
 
         # Register active request for stop callback
@@ -1152,6 +1199,7 @@ class MessageOrchestrator:
             approved_directory=self.settings.approved_directory,
             draft_streamer=draft_streamer,
             interrupt_event=interrupt_event,
+            mode=shown_mode,
         )
 
         # Independent typing heartbeat — stays alive even with no stream events
@@ -1182,7 +1230,9 @@ class MessageOrchestrator:
                     update, context, interrupt_event
                 ),
                 plan_callback=self._plan_callback(update, context, interrupt_event),
-                permission_mode=permission_mode,
+                permission_mode=modes.permission_mode,
+                accept_edits=modes.accept_edits,
+                plan_approved_mode=modes.plan_approved_mode,
             )
 
             # New session created successfully — clear the one-shot flag
@@ -1430,6 +1480,8 @@ class MessageOrchestrator:
                 force_new=force_new,
                 effort=get_effort(context),
                 question_callback=self._question_callback(update, context),
+                plan_callback=self._plan_callback(update, context),
+                **self._run_mode_kwargs(context),
             )
 
             if force_new:
@@ -1634,6 +1686,8 @@ class MessageOrchestrator:
                 images=images,
                 effort=get_effort(context),
                 question_callback=self._question_callback(update, context),
+                plan_callback=self._plan_callback(update, context),
+                **self._run_mode_kwargs(context),
             )
         finally:
             heartbeat.cancel()
@@ -1860,6 +1914,110 @@ class MessageOrchestrator:
             await active.progress_msg.edit_text("Stopping...", reply_markup=None)
         except Exception:
             pass
+
+    def _run_mode_kwargs(self, context: ContextTypes.DEFAULT_TYPE) -> Dict[str, Any]:
+        """run_command arguments for the conversation's permission mode."""
+        modes = run_modes(get_permission_mode(context, self.settings))
+        return {
+            "permission_mode": modes.permission_mode,
+            "accept_edits": modes.accept_edits,
+            "plan_approved_mode": modes.plan_approved_mode,
+        }
+
+    def _mode_menu(self, current: ConversationMode) -> Tuple[str, InlineKeyboardMarkup]:
+        """Text and picker keyboard for /mode."""
+        offered = available_modes(self.settings)
+        lines = [f"🔐 <b>Permission mode</b>: <code>{current}</code>", ""]
+        for m in offered:
+            marker = "•" if m == current else "◦"
+            lines.append(f"{marker} <code>{m}</code> — {MODE_DESCRIPTIONS[m]}")
+        if not self.settings.disable_tool_validation:
+            lines.append("")
+            lines.append(
+                "<i>auto and bypass need DISABLE_TOOL_VALIDATION=true: they "
+                "skip the bot's directory checks.</i>"
+            )
+        if not self.settings.interactive_tool_approval:
+            lines.append("")
+            lines.append(
+                "<i>Approval prompts are off (INTERACTIVE_TOOL_APPROVAL), so "
+                "acceptEdits behaves like default.</i>"
+            )
+        buttons = [
+            InlineKeyboardButton(
+                f"✅ {m}" if m == current else m, callback_data=f"mode:{m}"
+            )
+            for m in offered
+        ]
+        rows = [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    async def agentic_mode_command(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/mode [name]: show or set the conversation's permission mode."""
+        assert update.message is not None and update.effective_user is not None
+        args = list(context.args or [])
+        current = get_permission_mode(context, self.settings)
+
+        if not args:
+            text, keyboard = self._mode_menu(current)
+            await update.message.reply_text(
+                text, parse_mode="HTML", reply_markup=keyboard
+            )
+            return
+
+        requested = parse_mode(args[0]) if len(args) == 1 else None
+        if requested is None or requested not in available_modes(self.settings):
+            offered = "|".join(available_modes(self.settings))
+            await update.message.reply_text(
+                f"❌ Unknown or unavailable mode.\n\nUsage: <code>/mode {offered}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        set_permission_mode(context, requested)
+        await update.message.reply_text(
+            f"✅ Permission mode set to <code>{requested}</code> for this "
+            f"conversation: {escape_html(MODE_DESCRIPTIONS[requested])}.",
+            parse_mode="HTML",
+        )
+        await self._audit_mode_change(update, context, requested)
+
+    async def _handle_mode_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """mode:<name> buttons from the /mode picker."""
+        query = update.callback_query
+        assert query is not None and query.data is not None
+        requested = parse_mode(query.data.split(":", 1)[1])
+        if requested is None or requested not in available_modes(self.settings):
+            await query.answer("That mode is not available.", show_alert=True)
+            return
+
+        set_permission_mode(context, requested)
+        await query.answer(f"Mode: {requested}")
+        text, keyboard = self._mode_menu(requested)
+        try:
+            await query.edit_message_text(
+                text, parse_mode="HTML", reply_markup=keyboard
+            )
+        except Exception:
+            pass
+        await self._audit_mode_change(update, context, requested)
+
+    @staticmethod
+    async def _audit_mode_change(
+        update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str
+    ) -> None:
+        audit_logger = context.bot_data.get("audit_logger")
+        if audit_logger and update.effective_user is not None:
+            await audit_logger.log_command(
+                user_id=update.effective_user.id,
+                command="mode",
+                args=[mode],
+                success=True,
+            )
 
     def _question_callback(
         self,

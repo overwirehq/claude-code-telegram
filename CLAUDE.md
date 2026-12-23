@@ -107,6 +107,8 @@ Optional interactive approval layer: when `INTERACTIVE_TOOL_APPROVAL=true`, tool
 
 Plan mode (roadmap 1.2): `/plan <task>` runs with `permission_mode="plan"`. `ExitPlanMode` is resolved in `can_use_tool` like `AskUserQuestion` (both are in `INTERACTIVE_TOOLS`, stripped from `allowed_tools` whenever the callback is wired). The plan text comes from the `plan` field the CLI injects from Claude's plan file, falling back to reading `planFilePath` only inside `~/.claude/plans/`. Approve returns `PermissionResultAllow(updated_permissions=[setMode "default", session])`; it is "default", not `acceptEdits`, so guarded tools keep going through `can_use_tool` after approval. Revise denies with the user's feedback (Claude revises and calls `ExitPlanMode` again). Cancel, timeout, Stop or a failed prompt deny with `interrupt=True`. A call with no plan text is denied back to Claude (`PLAN_MISSING_MSG`) without asking the user. Plan mode is kept read-only by a `PreToolUse` hook (`_make_plan_mode_hook`), not by `can_use_tool`: the CLI still sends `Write`/`Edit` there in plan mode, and the callback would allow any path inside the approved directory. The hook denies `PLAN_BLOCKED_TOOLS` while the hook input's `permission_mode` is `plan` (Claude Code internal paths such as the plan file excepted). That mode comes from the CLI, so it also covers `EnterPlanMode`, which never reaches `can_use_tool`; `tests/live/test_cli_contract.py` checks both. The live tests (`tests/live/test_live_bot.py`) confirm against the real CLI that it leaves plan mode by itself on approval and that edits after approval still reach `can_use_tool`; the `setMode` pins that rather than enabling it. Every agentic run gets a `plan_callback` because Claude can enter plan mode by itself; runs without one (webhooks, scheduler) keep the CLI's default and allow the call.
 
+Permission modes (roadmap 1.3): `/mode` stores a conversation mode (`src/bot/utils/permission_mode.py`, per topic via `thread_state` like `/effort`), which `run_modes()` translates for each run. It is never handed to the CLI as is: the CLI's `acceptEdits` and `auto` modes (and `bypassPermissions`) approve tool calls without a `can_use_tool` request, which makes the boundary checks inert; the live tests confirm this for `acceptEdits` (Write) and `auto` (Bash). So the bot's `acceptEdits` keeps the CLI in default mode and passes `accept_edits=True`, which makes `can_use_tool` skip only the approval prompt for `EDIT_TOOLS`. `auto` and `bypass` map to the CLI modes and are offered only with `DISABLE_TOOL_VALIDATION=true`. As a backstop, `execute_command` replaces any `permission_mode` or `plan_approved_mode` in `UNCHECKED_PERMISSION_MODES` with default while the boundary checks are active. `plan_approved_mode` is the mode an approved plan switches to: the conversation's (default for `default`/`acceptEdits`/`plan`).
+
 Webhook authentication: GitHub HMAC-SHA256 signature verification, generic Bearer token for other providers, atomic deduplication via `webhook_events` table.
 
 ### Configuration
@@ -119,7 +121,7 @@ Security relaxation (trusted environments only): `DISABLE_SECURITY_PATTERNS` (de
 
 Interactive tool approval: `INTERACTIVE_TOOL_APPROVAL` (default false), `INTERACTIVE_TOOL_APPROVAL_TOOLS` (default `Bash,Write,Edit`), `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS` (default 60), `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION` (default `deny`).
 
-Claude's questions and plans: `ASK_USER_QUESTION_TIMEOUT_SECONDS` (default 300), `PLAN_APPROVAL_TIMEOUT_SECONDS` (default 900).
+Claude's questions and plans: `ASK_USER_QUESTION_TIMEOUT_SECONDS` (default 300), `PLAN_APPROVAL_TIMEOUT_SECONDS` (default 900), `DEFAULT_PERMISSION_MODE` (default `default`).
 
 Multi-project topics: `ENABLE_PROJECT_THREADS` (default false), `PROJECT_THREADS_MODE` (`private`|`group`), `PROJECT_THREADS_CHAT_ID` (required for group mode), `PROJECTS_CONFIG_PATH` (path to YAML project registry), `PROJECT_THREADS_SYNC_ACTION_INTERVAL_SECONDS` (default `1.1`, set `0` to disable pacing). See `config/projects.example.yaml`.
 
@@ -145,7 +147,7 @@ All datetimes use timezone-aware UTC: `datetime.now(UTC)` (not `datetime.utcnow(
 
 ### Agentic mode
 
-Agentic mode commands: `/start`, `/new`, `/status`, `/verbose`, `/effort`, `/plan`, `/repo`, `/restart`. If `ENABLE_PROJECT_THREADS=true`: `/sync_threads`. To add a new command:
+Agentic mode commands: `/start`, `/new`, `/status`, `/verbose`, `/effort`, `/mode`, `/plan`, `/repo`, `/restart`. If `ENABLE_PROJECT_THREADS=true`: `/sync_threads`. To add a new command:
 
 1. Add handler function in `src/bot/orchestrator.py`
 2. Register in `MessageOrchestrator._register_agentic_handlers()`

@@ -54,6 +54,8 @@ class ClaudeIntegration:
         question_callback: Optional[QuestionCallback] = None,
         plan_callback: Optional[PlanCallback] = None,
         permission_mode: Optional[PermissionMode] = None,
+        accept_edits: bool = False,
+        plan_approved_mode: Optional[PermissionMode] = None,
     ) -> ClaudeResponse:
         """Run Claude Code command with full integration."""
         logger.info(
@@ -109,6 +111,8 @@ class ClaudeIntegration:
                     question_callback=question_callback,
                     plan_callback=plan_callback,
                     permission_mode=permission_mode,
+                    accept_edits=accept_edits,
+                    plan_approved_mode=plan_approved_mode,
                 )
             except Exception as resume_error:
                 # If resume failed (e.g., session expired/missing on Claude's side),
@@ -140,6 +144,8 @@ class ClaudeIntegration:
                         question_callback=question_callback,
                         plan_callback=plan_callback,
                         permission_mode=permission_mode,
+                        accept_edits=accept_edits,
+                        plan_approved_mode=plan_approved_mode,
                     )
                 else:
                     raise
@@ -192,6 +198,8 @@ class ClaudeIntegration:
         question_callback: Optional[QuestionCallback] = None,
         plan_callback: Optional[PlanCallback] = None,
         permission_mode: Optional[PermissionMode] = None,
+        accept_edits: bool = False,
+        plan_approved_mode: Optional[PermissionMode] = None,
     ) -> ClaudeResponse:
         """Execute command via SDK."""
         return await self.sdk_manager.execute_command(
@@ -207,6 +215,8 @@ class ClaudeIntegration:
             question_callback=question_callback,
             plan_callback=plan_callback,
             permission_mode=permission_mode,
+            accept_edits=accept_edits,
+            plan_approved_mode=plan_approved_mode,
         )
 
     async def _find_resumable_session(

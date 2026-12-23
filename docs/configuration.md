@@ -110,6 +110,33 @@ is approved the bot refuses file edits (`Write`, `Edit`, `MultiEdit`,
 PLAN_APPROVAL_TIMEOUT_SECONDS=900
 ```
 
+#### Permission Modes
+
+`/mode` sets how much Claude may do without asking, per conversation (and per
+project topic). The progress message names the mode unless it is `default`.
+
+| Mode | What asks first |
+|------|-----------------|
+| `default` | Tools in `INTERACTIVE_TOOL_APPROVAL_TOOLS`, when approval is on |
+| `acceptEdits` | Same, except file edits (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`) |
+| `plan` | Every message: Claude plans read-only and you approve the plan first |
+| `auto` | Nothing the CLI's classifier accepts. Needs `DISABLE_TOOL_VALIDATION=true` |
+| `bypass` | Nothing. Needs `DISABLE_TOOL_VALIDATION=true` |
+
+`acceptEdits` only skips the approval prompt: edits are still checked against
+`APPROVED_DIRECTORY`. Without `INTERACTIVE_TOOL_APPROVAL=true` there is no
+prompt to skip, so it behaves like `default`. `auto` and `bypass` hand every
+decision to the Claude CLI, which then never asks the bot, so the directory
+and Bash checks do not run; they are offered only where those checks are
+already off. `/plan <task>` in any mode plans first and then returns to the
+conversation's mode once approved.
+
+```bash
+# Mode a conversation starts in until /mode changes it (default: default).
+# auto and bypass require DISABLE_TOOL_VALIDATION=true.
+DEFAULT_PERMISSION_MODE=default
+```
+
 #### Claude Configuration
 
 ```bash
