@@ -1086,6 +1086,14 @@ class MessageOrchestrator:
         session_grants: Set[str] = set()
         if self.settings.interactive_tool_approval:
             storage = context.bot_data.get("storage")
+            if not session_id and not force_new:
+                # After a restart user_data is empty, and run_command would
+                # only find the session it auto-resumes later. Look it up now,
+                # so that session's grants load, and pass it on so the run
+                # resumes exactly the session the grants came from.
+                session_id = await self._resumable_session_id(
+                    claude_integration, user_id, current_dir
+                )
             grant_session_id = None if force_new else session_id
             session_grants = await self._load_session_grants(storage, grant_session_id)
 
@@ -1928,6 +1936,20 @@ class MessageOrchestrator:
                 self._pending_tool_approvals.pop(request_id, None)
 
         return request_approval
+
+    @staticmethod
+    async def _resumable_session_id(
+        claude_integration: Any, user_id: int, directory: Path
+    ) -> Optional[str]:
+        """The session run_command would auto-resume, or None."""
+        try:
+            existing = await claude_integration._find_resumable_session(
+                user_id, directory
+            )
+        except Exception as e:
+            logger.warning("Failed to look up resumable session", error=str(e))
+            return None
+        return existing.session_id if existing else None
 
     @staticmethod
     async def _load_session_grants(storage: Any, session_id: Optional[str]) -> Set[str]:
