@@ -11,7 +11,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 import structlog
 from telegram import (
@@ -44,6 +44,7 @@ from .utils.image_extractor import (
     validate_image_path,
 )
 from .utils.quote_prompt import build_user_prompt
+from .utils.tool_grants import describe_rule, grant_rule, is_granted
 from .utils.working_directory import _update_working_directory_from_claude_response
 
 logger = structlog.get_logger()
@@ -139,6 +140,8 @@ class PendingToolApproval:
 
     user_id: int
     future: "asyncio.Future[bool]"
+    # Set by the "Allow for this session" button before the future resolves.
+    allow_for_session: bool = False
 
 
 class MessageOrchestrator:
@@ -1080,12 +1083,35 @@ class MessageOrchestrator:
         heartbeat = self._start_typing_heartbeat(chat)
 
         approval_cb = None
+        session_grants: Set[str] = set()
         if self.settings.interactive_tool_approval:
+            storage = context.bot_data.get("storage")
+            if not session_id and not force_new:
+                # After a restart user_data is empty, and run_command would
+                # only find the session it auto-resumes later. Look it up now,
+                # so that session's grants load, and pass it on so the run
+                # resumes exactly the session the grants came from.
+                session_id = await self._resumable_session_id(
+                    claude_integration, user_id, current_dir
+                )
+            grant_session_id = None if force_new else session_id
+            session_grants = await self._load_session_grants(storage, grant_session_id)
+
+            async def _persist_grant(rule: str) -> None:
+                # A new session has no id until the run ends; its grants are
+                # written then (below).
+                if storage is not None and grant_session_id:
+                    await storage.tool_grants.add_rules(
+                        grant_session_id, user_id, [rule]
+                    )
+
             approval_cb = self._make_tool_approval_callback(
                 user_id=user_id,
                 chat_id=chat.id,
                 bot=context.bot,
                 message_thread_id=update.message.message_thread_id,
+                grants=session_grants,
+                on_grant=_persist_grant,
             )
 
         success = True
@@ -1107,6 +1133,12 @@ class MessageOrchestrator:
                 context.user_data["force_new_session"] = False
 
             context.user_data["claude_session_id"] = claude_response.session_id
+            await self._save_session_grants(
+                context.bot_data.get("storage"),
+                claude_response.session_id,
+                user_id,
+                session_grants,
+            )
 
             # Track directory changes
             _update_working_directory_from_claude_response(
@@ -1782,15 +1814,33 @@ class MessageOrchestrator:
         chat_id: int,
         bot: Any,
         message_thread_id: Optional[int],
+        grants: Optional[Set[str]] = None,
+        on_grant: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Callable[[str, Dict[str, Any]], Awaitable[bool]]:
         """Build an approval_callback closure for a single Claude run.
 
         Sends a Telegram Allow/Deny prompt for a tool call and blocks (with a
         timeout) until the user responds via the ``tapv:`` callback handler.
         Fails closed (denies) on timeout.
+
+        With ``grants`` (the session's "allow for this session" rules, see
+        ``utils/tool_grants.py``), a call a grant covers is allowed without a
+        prompt, and the prompt offers a third button that adds the call's rule
+        to ``grants`` and hands it to ``on_grant`` to persist. This runs after
+        ``can_use_tool``'s path and Bash boundary checks, so a grant skips the
+        prompt only.
         """
 
         async def request_approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+            if grants is not None and is_granted(grants, tool_name, tool_input):
+                logger.info(
+                    "Tool call allowed by session grant",
+                    tool_name=tool_name,
+                    user_id=user_id,
+                )
+                return True
+
+            rule = grant_rule(tool_name, tool_input) if grants is not None else None
             request_id = uuid.uuid4().hex[:12]
             summary = self._summarize_tool_input_for_approval(tool_name, tool_input)
             text = f"⚠️ Claude wants to run <b>{escape_html(tool_name)}</b>"
@@ -1807,7 +1857,19 @@ class MessageOrchestrator:
                         InlineKeyboardButton(
                             "❌ Deny", callback_data=f"tapv:deny:{request_id}"
                         ),
-                    ]
+                    ],
+                    *(
+                        [
+                            [
+                                InlineKeyboardButton(
+                                    f"🔓 Allow {describe_rule(rule)} for this session",
+                                    callback_data=f"tapv:session:{request_id}",
+                                )
+                            ]
+                        ]
+                        if rule is not None
+                        else []
+                    ),
                 ]
             )
 
@@ -1816,9 +1878,8 @@ class MessageOrchestrator:
             # finds an entry instead of hitting "Already handled." and
             # stalling the future until timeout.
             future: "asyncio.Future[bool]" = asyncio.get_running_loop().create_future()
-            self._pending_tool_approvals[request_id] = PendingToolApproval(
-                user_id=user_id, future=future
-            )
+            pending = PendingToolApproval(user_id=user_id, future=future)
+            self._pending_tool_approvals[request_id] = pending
 
             try:
                 msg = await bot.send_message(
@@ -1833,10 +1894,26 @@ class MessageOrchestrator:
                 raise
 
             try:
-                return await asyncio.wait_for(
+                approved = await asyncio.wait_for(
                     future,
                     timeout=self.settings.interactive_tool_approval_timeout_seconds,
                 )
+                if approved and pending.allow_for_session and rule is not None:
+                    assert grants is not None
+                    grants.add(rule)
+                    logger.info("Tool granted for session", rule=rule, user_id=user_id)
+                    if on_grant is not None:
+                        try:
+                            await on_grant(rule)
+                        except Exception as e:
+                            # The grant still holds for this run; only its
+                            # survival across a restart is lost.
+                            logger.warning(
+                                "Failed to persist session grant",
+                                rule=rule,
+                                error=str(e),
+                            )
+                return approved
             except asyncio.TimeoutError:
                 timeout_allow = (
                     self.settings.interactive_tool_approval_timeout_action == "allow"
@@ -1860,6 +1937,51 @@ class MessageOrchestrator:
 
         return request_approval
 
+    @staticmethod
+    async def _resumable_session_id(
+        claude_integration: Any, user_id: int, directory: Path
+    ) -> Optional[str]:
+        """The session run_command would auto-resume, or None."""
+        try:
+            existing = await claude_integration._find_resumable_session(
+                user_id, directory
+            )
+        except Exception as e:
+            logger.warning("Failed to look up resumable session", error=str(e))
+            return None
+        return existing.session_id if existing else None
+
+    @staticmethod
+    async def _load_session_grants(storage: Any, session_id: Optional[str]) -> Set[str]:
+        """Return the session's "allow for this session" rules (empty on error)."""
+        if storage is None or not session_id:
+            return set()
+        try:
+            return set(await storage.tool_grants.get_rules(session_id))
+        except Exception as e:
+            logger.warning(
+                "Failed to load session grants", session_id=session_id, error=str(e)
+            )
+            return set()
+
+    @staticmethod
+    async def _save_session_grants(
+        storage: Any, session_id: Optional[str], user_id: int, grants: Set[str]
+    ) -> None:
+        """Write a run's grants under the session id the run ended with.
+
+        Covers a new session (no id until now) and a resume that fell back to
+        a fresh session; for a resumed session the rows already exist.
+        """
+        if storage is None or not session_id or not grants:
+            return
+        try:
+            await storage.tool_grants.add_rules(session_id, user_id, sorted(grants))
+        except Exception as e:
+            logger.warning(
+                "Failed to save session grants", session_id=session_id, error=str(e)
+            )
+
     async def _handle_tool_approval_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -1880,12 +2002,18 @@ class MessageOrchestrator:
             await query.answer("Already handled.", show_alert=False)
             return
 
-        approved = action == "allow"
+        approved = action in ("allow", "session")
+        pending.allow_for_session = action == "session"
         pending.future.set_result(approved)
-        await query.answer("Allowed" if approved else "Denied", show_alert=False)
+        if pending.allow_for_session:
+            answer, status = "Allowed for this session", "✅ Allowed for this session"
+        elif approved:
+            answer, status = "Allowed", "✅ Allowed"
+        else:
+            answer, status = "Denied", "❌ Denied"
+        await query.answer(answer, show_alert=False)
 
         try:
-            status = "✅ Allowed" if approved else "❌ Denied"
             await query.edit_message_text(status, reply_markup=None)
         except Exception:
             pass

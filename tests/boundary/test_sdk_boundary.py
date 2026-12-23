@@ -358,6 +358,48 @@ async def test_static_check_runs_before_the_approval_prompt(
     assert not fake_cli.last.decision_for("Write").permitted
 
 
+async def test_session_grant_keeps_every_call_on_can_use_tool(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """An "Allow for this session" grant (roadmap 1.4) lives in the bot, not a CLI
+    allow rule: after it, later calls still reach can_use_tool, so the
+    boundary check still denies a write outside the project. Only the prompt
+    is skipped."""
+    from src.bot.utils.tool_grants import grant_rule, is_granted
+
+    grants: set = set()
+    prompted: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        if is_granted(grants, tool_name, tool_input):
+            return True
+        prompted.append(tool_input["file_path"])
+        rule = grant_rule(tool_name, tool_input)
+        assert rule is not None
+        grants.add(rule)  # the user pressed "Allow Write for this session"
+        return True
+
+    fake_cli.script(
+        scripted(
+            tool_use("Write", {"file_path": "a.py", "content": ""}, tool_id="toolu_a"),
+            tool_use("Write", {"file_path": "b.py", "content": ""}, tool_id="toolu_b"),
+            tool_use(
+                "Write", {"file_path": "/etc/passwd", "content": ""}, tool_id="toolu_c"
+            ),
+            result(),
+        )
+    )
+
+    await _approval_manager(project_dir).execute_command(
+        "write them", project_dir, approval_callback=approval
+    )
+
+    assert prompted == ["a.py"]
+    decisions = [d for d in fake_cli.last.decisions if d.tool_name == "Write"]
+    assert [d.asked_sdk for d in decisions] == [True, True, True]
+    assert [d.permitted for d in decisions] == [True, True, False]
+
+
 async def test_gated_tool_is_stripped_even_when_not_guarded(
     fake_cli: FakeCLI, project_dir: Path
 ) -> None:

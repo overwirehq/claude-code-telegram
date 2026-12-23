@@ -75,6 +75,14 @@ INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS=60
 INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION=deny
 ```
 
+Each prompt also offers **Allow … for this session**, which allows the call and
+every later one like it until the Claude session ends (`/new` starts a new
+one): a tool by name (`Write`), or a shell command by its first word (`git …`).
+Commands with shell operators or a wrapper such as `sudo` are always prompted
+for. The grant only skips the prompt; the `APPROVED_DIRECTORY` and Bash
+boundary checks still apply to every call. Grants are stored with the session
+and survive a restart.
+
 #### Claude Configuration
 
 ```bash
