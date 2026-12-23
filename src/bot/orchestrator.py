@@ -156,6 +156,10 @@ class MessageOrchestrator:
             timeout_seconds=settings.ask_user_question_timeout_seconds
         )
         self._known_commands: frozenset[str] = frozenset()
+        # The update processor's sequential lock (see core.py): one regular
+        # update at a time. A typed answer skips it, so one that finds its
+        # question already closed takes it here before starting a run.
+        self.sequential_lock = asyncio.Lock()
 
     def _inject_deps(self, handler: Callable) -> Callable:  # type: ignore[type-arg]
         """Wrap handler to inject dependencies into context.bot_data."""
@@ -1004,8 +1008,22 @@ class MessageOrchestrator:
     ) -> None:
         """Direct Claude passthrough. Simple progress. No suggestions."""
         # A message sent while Claude is waiting on a question answers it.
+        skipped_lock = self.questions.holds_claim(update)
         if self.questions.take_answer(update):
             return
+        if skipped_lock:
+            # It arrived as an answer and skipped the sequential lock, but the
+            # question closed first (timeout, Stop, a button). As a new
+            # prompt it has to queue like any other message.
+            async with self.sequential_lock:
+                await self._agentic_text_run(update, context)
+            return
+        await self._agentic_text_run(update, context)
+
+    async def _agentic_text_run(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Send ``update``'s text to Claude as a new prompt."""
 
         user_id = update.effective_user.id
         # Include reply/quote context so Claude sees the fragment the user is

@@ -1,7 +1,7 @@
 """Selective-concurrency update processor for PTB.
 
 Regular updates (messages, commands) process sequentially -- one at a time.
-Priority callbacks (stop:*, tapv:*, askq:*) and typed answers to an open
+Priority callbacks (stop:*, tapv:*, askq:*) and a typed answer to an open
 AskUserQuestion bypass the queue and run immediately so they can interrupt
 or unblock the currently-running handler.
 """
@@ -34,18 +34,31 @@ class StopAwareUpdateProcessor(BaseUpdateProcessor):
     the lock, awaiting that same user's Allow/Deny click -> it must run
     concurrently too, or it would deadlock waiting behind itself. The same
     holds for an AskUserQuestion button (``askq:*``) and for a text message
-    that answers an open question, which ``is_priority_message`` recognises.
+    that answers an open question.
+
+    A typed answer is *claimed* when it arrives (``claim_message``), not
+    when its handler runs: the handler only gets to it after the middleware,
+    so checking "is a question open?" on arrival would let a second message
+    sent right behind the answer skip the lock too, find the question closed
+    and start a run alongside the one that asked. Only one message holds the
+    claim; the rest queue as usual. ``release_message`` drops the claim once
+    the handler is done with it (or the middleware rejected the update), so
+    an unused claim never keeps the question to itself.
     """
 
     _PRIORITY_PREFIXES = ("stop:", "tapv:", "askq:")
 
     def __init__(
-        self, is_priority_message: Optional[Callable[[object], bool]] = None
+        self,
+        claim_message: Optional[Callable[[object], bool]] = None,
+        release_message: Optional[Callable[[object], None]] = None,
+        sequential_lock: Optional[asyncio.Lock] = None,
     ) -> None:
         # High limit so priority callbacks are never blocked by semaphore
         super().__init__(max_concurrent_updates=256)
-        self._sequential_lock = asyncio.Lock()
-        self._is_priority_message = is_priority_message
+        self._sequential_lock = sequential_lock or asyncio.Lock()
+        self._claim_message = claim_message
+        self._release_message = release_message
 
     @classmethod
     def _is_priority_callback(cls, update: object) -> bool:
@@ -65,11 +78,15 @@ class StopAwareUpdateProcessor(BaseUpdateProcessor):
         coroutine: Awaitable[Any],
     ) -> None:
         """Process an update, applying sequential lock for non-priority updates."""
-        if self._is_priority_callback(update) or (
-            self._is_priority_message is not None and self._is_priority_message(update)
-        ):
+        if self._is_priority_callback(update):
             # Run immediately -- no sequential lock
             await coroutine
+        elif self._claim_message is not None and self._claim_message(update):
+            try:
+                await coroutine
+            finally:
+                if self._release_message is not None:
+                    self._release_message(update)
         else:
             # One at a time for everything else
             async with self._sequential_lock:

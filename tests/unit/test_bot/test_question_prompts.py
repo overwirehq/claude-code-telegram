@@ -69,10 +69,15 @@ def _press(data: str, user_id: int = USER) -> MagicMock:
     return update
 
 
+_update_ids = iter(range(1, 1_000_000))
+
+
 def _typed(
     text: str, user_id: int = USER, chat_id: int = CHAT, thread: Optional[int] = None
 ) -> MagicMock:
     update = MagicMock(spec=Update)
+    update.update_id = next(_update_ids)
+    update.callback_query = None
     update.message.text = text
     update.message.chat.id = chat_id
     update.message.message_thread_id = thread
@@ -297,7 +302,7 @@ async def test_answers_bypass_the_sequential_lock() -> None:
         return update
 
     answer, other = message_update(), message_update()
-    processor = StopAwareUpdateProcessor(is_priority_message=lambda u: u is answer)
+    processor = StopAwareUpdateProcessor(claim_message=lambda u: u is answer)
     release = asyncio.Event()
 
     async def run_holding_the_lock() -> None:
@@ -333,3 +338,130 @@ def test_askq_buttons_are_priority_callbacks() -> None:
     update = MagicMock(spec=Update)
     update.callback_query.data = "askq:abc:o1"
     assert StopAwareUpdateProcessor._is_priority_callback(update)
+
+
+async def test_back_to_back_texts_do_not_start_a_concurrent_run(
+    prompter: QuestionPrompter, bot: FakeBot
+) -> None:
+    """Two texts sent close together: one answers, the other queues.
+
+    Regression for the race where both were waved past the lock on arrival,
+    and the second, finding the question answered, started a new run
+    alongside the one that asked.
+    """
+    lock = asyncio.Lock()
+    processor = StopAwareUpdateProcessor(
+        claim_message=prompter.claim_answer,
+        release_message=prompter.release_answer,
+        sequential_lock=lock,
+    )
+    active = 0
+    peak = 0
+    new_runs: List[str] = []
+
+    async def run(text: str, release: asyncio.Event) -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        new_runs.append(text)
+        try:
+            await release.wait()
+        finally:
+            active -= 1
+
+    async def handler(update: MagicMock) -> None:
+        # What agentic_text does, behind some middleware delay.
+        await asyncio.sleep(0.01)
+        skipped_lock = prompter.holds_claim(update)
+        if prompter.take_answer(update):
+            return
+        done = asyncio.Event()
+        done.set()
+        if skipped_lock:
+            async with lock:
+                await run(update.message.text, done)
+        else:
+            await run(update.message.text, done)
+
+    # The run that asks holds the lock until its question is answered.
+    finish_asking_run = asyncio.Event()
+
+    async def asking_run() -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            assert await prompter.ask(
+                [OPEN], bot=bot, user_id=USER, chat_id=CHAT, message_thread_id=None
+            ) == {OPEN["question"]: "part one"}
+            await finish_asking_run.wait()
+        finally:
+            active -= 1
+
+    first_prompt = MagicMock(spec=Update)
+    first_prompt.callback_query = None
+    asking = asyncio.ensure_future(
+        processor.do_process_update(first_prompt, asking_run())
+    )
+    await bot.next_question()
+
+    answer, follow_up = _typed("part one"), _typed("part two")
+    handled = [
+        asyncio.ensure_future(processor.do_process_update(u, handler(u)))
+        for u in (answer, follow_up)
+    ]
+    await asyncio.sleep(0.05)
+
+    # The follow-up waits behind the run instead of running beside it.
+    assert new_runs == []
+    assert not handled[1].done()
+    assert peak == 1
+
+    finish_asking_run.set()
+    await asyncio.wait_for(asyncio.gather(asking, *handled), 1)
+    assert new_runs == ["part two"]
+    assert peak == 1
+
+
+async def test_claim_is_released_when_the_answer_is_not_used(
+    prompter: QuestionPrompter, bot: FakeBot
+) -> None:
+    """A claimed message the middleware drops must not keep the question."""
+    task = _start(prompter, bot, [OPEN])
+    await bot.next_question()
+
+    dropped, retry = _typed("rejected"), _typed("billing-api")
+    assert prompter.claim_answer(dropped)
+    assert not prompter.claim_answer(retry)
+    assert not prompter.take_answer(retry)
+
+    prompter.release_answer(dropped)
+    assert prompter.claim_answer(retry)
+    assert prompter.take_answer(retry)
+    assert await task == {OPEN["question"]: "billing-api"}
+    # Taking the answer frees the claim for the next question.
+    assert not prompter.holds_claim(retry)
+
+
+async def test_claim_that_finds_the_question_closed_runs_under_the_lock() -> None:
+    """agentic_text queues a claimed message whose question has closed."""
+    from src.bot.orchestrator import MessageOrchestrator
+
+    settings = MagicMock()
+    settings.ask_user_question_timeout_seconds = 5
+    orchestrator = MessageOrchestrator(settings, {})
+    update = _typed("hello")
+    seen_locked: List[bool] = []
+
+    async def fake_run(update: Any, context: Any) -> None:
+        seen_locked.append(orchestrator.sequential_lock.locked())
+
+    orchestrator._agentic_text_run = fake_run
+    orchestrator.questions._claims[(CHAT, None, USER)] = update.update_id
+
+    await orchestrator.agentic_text(update, MagicMock())
+    assert seen_locked == [True]
+
+    orchestrator.questions._claims.clear()
+    await orchestrator.agentic_text(_typed("plain"), MagicMock())
+    assert seen_locked == [True, False]

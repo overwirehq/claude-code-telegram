@@ -82,7 +82,9 @@ class ClaudeCodeBot:
 
         builder.concurrent_updates(
             StopAwareUpdateProcessor(
-                is_priority_message=self.orchestrator.questions.is_answer
+                claim_message=self.orchestrator.questions.claim_answer,
+                release_message=self.orchestrator.questions.release_answer,
+                sequential_lock=self.orchestrator.sequential_lock,
             )
         )
 

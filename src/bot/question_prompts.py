@@ -10,6 +10,8 @@ proceed on its own judgment.
 
 Button presses (``askq:``) and typed answers bypass the sequential update
 lock (see ``StopAwareUpdateProcessor``): the run that asked is holding it.
+A typed answer is claimed when it arrives (``claim_answer``), so only one
+message per open question skips the lock; one sent right behind it queues.
 """
 
 import asyncio
@@ -60,6 +62,9 @@ class QuestionPrompter:
         self.timeout_seconds = timeout_seconds
         self._pending: Dict[str, _PendingQuestion] = {}
         self._by_reply_key: Dict[_ReplyKey, str] = {}
+        # Reply key -> update_id of the message that claimed the open
+        # question on arrival and is on its way to take_answer().
+        self._claims: Dict[_ReplyKey, object] = {}
 
     # ------------------------------------------------------------------
     # Asking
@@ -314,23 +319,67 @@ class QuestionPrompter:
             return None
         return (message.chat.id, message.message_thread_id, update.effective_user.id)
 
+    def _open_question(self, key: _ReplyKey) -> Optional[_PendingQuestion]:
+        request_id = self._by_reply_key.get(key)
+        pending = self._pending.get(request_id) if request_id else None
+        if pending is None or pending.future.done():
+            return None
+        return pending
+
     def is_answer(self, update: object) -> bool:
         """Whether ``update`` is a typed answer to an open question."""
         if not isinstance(update, Update):
             return False
         key = self._reply_key(update)
-        return key is not None and key in self._by_reply_key
+        return key is not None and self._open_question(key) is not None
+
+    def claim_answer(self, update: object) -> bool:
+        """Reserve the open question for ``update`` as it arrives.
+
+        True for the first message that can answer an open question and
+        that nothing else has claimed yet. That message may skip the
+        sequential lock; a second one sent before it was handled may not,
+        since it would find the question answered and start a new run while
+        the one that asked is still going.
+        """
+        if not isinstance(update, Update):
+            return False
+        key = self._reply_key(update)
+        if key is None or key in self._claims or self._open_question(key) is None:
+            return False
+        self._claims[key] = update.update_id
+        return True
+
+    def release_answer(self, update: object) -> None:
+        """Drop ``update``'s claim, whether or not it answered."""
+        if not isinstance(update, Update):
+            return
+        key = self._reply_key(update)
+        if key is not None and self._claims.get(key) == update.update_id:
+            del self._claims[key]
+
+    def holds_claim(self, update: Update) -> bool:
+        """Whether ``update`` skipped the sequential lock as an answer."""
+        key = self._reply_key(update)
+        return key is not None and self._claims.get(key) == update.update_id
 
     def take_answer(self, update: Update) -> bool:
-        """Resolve the open question with the typed text; False if none."""
+        """Resolve the open question with the typed text; False if none.
+
+        A question another message has claimed is left to that message.
+        """
         key = self._reply_key(update)
         if key is None:
             return False
-        request_id = self._by_reply_key.get(key)
-        pending = self._pending.get(request_id) if request_id else None
-        if pending is None or pending.future.done():
+        claim = self._claims.get(key)
+        if claim is not None and claim != update.update_id:
+            return False
+        pending = self._open_question(key)
+        if pending is None:
             return False
         assert update.message is not None and update.message.text is not None
         # Keep the user's line breaks; only bound the length.
         pending.future.set_result(update.message.text[:_MAX_TYPED_ANSWER_CHARS])
+        # Answered: the next question (if any) is open to a new claim.
+        self._claims.pop(key, None)
         return True
