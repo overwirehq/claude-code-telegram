@@ -54,6 +54,12 @@ When Claude uses a tool during a conversation, the tool name appears in real-tim
 | **TodoRead** | ☑️ | Read the current task list that Claude uses to track multi-step work. |
 | **TodoWrite** | ☑️ | Create or update a task list to plan and track progress on complex operations. |
 
+### User Interaction
+
+| Tool | Icon | Description |
+|------|------|-------------|
+| **AskUserQuestion** | ❓ | Ask the user one or more multiple-choice clarifying questions. In agentic mode each question is sent to Telegram as an inline keyboard, with an "Other…" button for a typed answer; the answers go back to Claude as the tool result. Unanswered questions (timeout, "Let Claude decide", or webhook and scheduled runs, which have nobody to ask) tell Claude to proceed on its own judgment. |
+
 ### Agent Orchestration
 
 | Tool | Icon | Description |

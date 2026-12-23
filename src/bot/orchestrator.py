@@ -6,6 +6,7 @@ delegates to existing full-featured handlers.
 """
 
 import asyncio
+import functools
 import re
 import time
 import uuid
@@ -30,10 +31,11 @@ from telegram.ext import (
     filters,
 )
 
-from ..claude.sdk_integration import StreamUpdate
+from ..claude.sdk_integration import QuestionCallback, StreamUpdate
 from ..config.settings import Settings
 from ..projects import PrivateTopicsUnavailableError
 from .commands import effort_command, restart_command, sync_threads
+from .question_prompts import QuestionPrompter
 from .utils.draft_streamer import DraftStreamer, generate_draft_id
 from .utils.effort import EFFORT_LEVELS, EFFORT_STATE_KEY, get_effort
 from .utils.error_messages import _format_error_message
@@ -115,6 +117,7 @@ _TOOL_ICONS: Dict[str, str] = {
     "NotebookEdit": "\U0001f4d3",
     "TodoRead": "\u2611\ufe0f",
     "TodoWrite": "\u2611\ufe0f",
+    "AskUserQuestion": "\u2753",
 }
 
 
@@ -149,7 +152,14 @@ class MessageOrchestrator:
         self.deps = deps
         self._active_requests: Dict[int, ActiveRequest] = {}
         self._pending_tool_approvals: Dict[str, PendingToolApproval] = {}
+        self.questions = QuestionPrompter(
+            timeout_seconds=settings.ask_user_question_timeout_seconds
+        )
         self._known_commands: frozenset[str] = frozenset()
+        # The update processor's sequential lock (see core.py): one regular
+        # update at a time. A typed answer skips it, so one that finds its
+        # question already closed takes it here before starting a run.
+        self.sequential_lock = asyncio.Lock()
 
     def _inject_deps(self, handler: Callable) -> Callable:  # type: ignore[type-arg]
         """Wrap handler to inject dependencies into context.bot_data."""
@@ -405,6 +415,14 @@ class MessageOrchestrator:
             CallbackQueryHandler(
                 self._inject_deps(self._handle_stop_callback),
                 pattern=r"^stop:",
+            )
+        )
+
+        # AskUserQuestion answer buttons
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self.questions.handle_callback),
+                pattern=r"^askq:",
             )
         )
 
@@ -989,6 +1007,24 @@ class MessageOrchestrator:
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         """Direct Claude passthrough. Simple progress. No suggestions."""
+        # A message sent while Claude is waiting on a question answers it.
+        skipped_lock = self.questions.holds_claim(update)
+        if self.questions.take_answer(update):
+            return
+        if skipped_lock:
+            # It arrived as an answer and skipped the sequential lock, but the
+            # question closed first (timeout, Stop, a button). As a new
+            # prompt it has to queue like any other message.
+            async with self.sequential_lock:
+                await self._agentic_text_run(update, context)
+            return
+        await self._agentic_text_run(update, context)
+
+    async def _agentic_text_run(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Send ``update``'s text to Claude as a new prompt."""
+
         user_id = update.effective_user.id
         # Include reply/quote context so Claude sees the fragment the user is
         # responding to, not just their new text.
@@ -1100,6 +1136,9 @@ class MessageOrchestrator:
                 interrupt_event=interrupt_event,
                 approval_callback=approval_cb,
                 effort=get_effort(context),
+                question_callback=self._question_callback(
+                    update, context, interrupt_event
+                ),
             )
 
             # New session created successfully — clear the one-shot flag
@@ -1346,6 +1385,7 @@ class MessageOrchestrator:
                 on_stream=on_stream,
                 force_new=force_new,
                 effort=get_effort(context),
+                question_callback=self._question_callback(update, context),
             )
 
             if force_new:
@@ -1549,6 +1589,7 @@ class MessageOrchestrator:
                 force_new=force_new,
                 images=images,
                 effort=get_effort(context),
+                question_callback=self._question_callback(update, context),
             )
         finally:
             heartbeat.cancel()
@@ -1775,6 +1816,28 @@ class MessageOrchestrator:
             await active.progress_msg.edit_text("Stopping...", reply_markup=None)
         except Exception:
             pass
+
+    def _question_callback(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        interrupt_event: Optional[asyncio.Event] = None,
+    ) -> QuestionCallback:
+        """Route this run's AskUserQuestion calls to the user who sent it."""
+        user, chat, message = (
+            update.effective_user,
+            update.effective_chat,
+            update.effective_message,
+        )
+        assert user is not None and chat is not None and message is not None
+        return functools.partial(
+            self.questions.ask,
+            bot=context.bot,
+            user_id=user.id,
+            chat_id=chat.id,
+            message_thread_id=message.message_thread_id,
+            interrupt_event=interrupt_event,
+        )
 
     def _make_tool_approval_callback(
         self,

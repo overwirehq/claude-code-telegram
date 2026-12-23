@@ -152,3 +152,29 @@ async def test_streaming_reaches_the_callback(project_dir: Path) -> None:
     )
     assert len(deltas) > 1
     assert response.completed_normally
+
+
+# --------------------------------------------------------------------------
+# AskUserQuestion (roadmap 1.1): what only the real CLI can confirm -- that it
+# takes our answers from updatedInput and hands them to Claude.
+# --------------------------------------------------------------------------
+
+
+async def test_answers_reach_claude(project_dir: Path, marker: str) -> None:
+    asked: List[Any] = []
+    choice = f"Blue-{marker}"
+
+    async def answer(questions: List[Dict[str, Any]]) -> Dict[str, str]:
+        asked.append(questions)
+        return {q["question"]: choice for q in questions}
+
+    response = await manager(project_dir).execute_command(
+        "Use the AskUserQuestion tool once to ask me which color I prefer, with "
+        f"exactly two options labelled 'Red-{marker}' and '{choice}'. Then reply "
+        "with only the label I chose.",
+        project_dir,
+        question_callback=answer,
+    )
+
+    assert asked, "AskUserQuestion never reached the question callback"
+    assert choice in response.content

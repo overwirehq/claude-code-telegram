@@ -88,6 +88,16 @@ class Settings(BaseSettings):
         ),
     )
 
+    ask_user_question_timeout_seconds: int = Field(
+        300,
+        gt=0,
+        description=(
+            "Seconds to wait for the user to answer one of Claude's "
+            "AskUserQuestion questions before telling Claude to proceed "
+            "without an answer. Not counted toward CLAUDE_TIMEOUT_SECONDS"
+        ),
+    )
+
     # Claude settings
     claude_binary_path: Optional[str] = Field(
         None, description="Path to Claude CLI binary (deprecated)"
@@ -138,6 +148,7 @@ class Settings(BaseSettings):
             "TodoWrite",
             "WebSearch",
             "Skill",
+            "AskUserQuestion",
         ],
         description="List of allowed Claude tools",
     )

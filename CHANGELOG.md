@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Claude's questions can be answered from Telegram** (roadmap 1.1): when Claude calls `AskUserQuestion` in agentic mode, each question is posted with one inline button per option (multi-select questions toggle checkmarks and finish with "Done"), and a plain message sent while a question is open answers it in your own words. The answers go back to Claude as the tool result, so it carries on with them instead of stalling or guessing. "Let Claude decide", the Stop button or `ASK_USER_QUESTION_TIMEOUT_SECONDS` (default 300) leave the questions unanswered, and Claude is told to proceed on its own judgment; webhook and scheduled runs, which have nobody to ask, get the same instruction. `AskUserQuestion` joins the default `CLAUDE_ALLOWED_TOOLS`; a custom list needs it added to use the feature
+
+### Changed
+- **Waiting on the user no longer counts toward `CLAUDE_TIMEOUT_SECONDS`**: time a run spends waiting for an answer to one of Claude's questions, or for an Allow/Deny click on an interactive approval prompt, is excluded from the run timeout, so a prompt answered after a few minutes no longer kills the run that asked it
+
 ## [1.9.0] - 2026-12-04
 
 Minor release: `/effort` and reply/quote context are new behaviour. It also

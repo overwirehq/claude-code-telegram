@@ -1,6 +1,7 @@
 """Claude Code Python SDK integration."""
 
 import asyncio
+import contextlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -287,6 +288,127 @@ GUARDED_TOOLS = FILE_TOOLS | BASH_TOOLS
 # Keys under which the guarded file tools pass their target path.
 _FILE_PATH_KEYS = ("file_path", "path", "notebook_path")
 
+# The tool Claude uses to ask the user clarifying questions. Like the guarded
+# tools it must reach can_use_tool -- that is where the answers are supplied,
+# as ``updated_input`` -- so it is kept out of ``allowed_tools`` too.
+ASK_USER_QUESTION_TOOL = "AskUserQuestion"
+
+# Asks the user a list of AskUserQuestion questions. Returns the answers,
+# keyed by question text (multi-select answers comma-separated, as the CLI
+# expects), or None when the user declined or did not answer in time.
+QuestionCallback = Callable[[List[Dict[str, Any]]], Awaitable[Optional[Dict[str, str]]]]
+
+# Tool results Claude sees when its questions go unanswered. They tell it to
+# carry on rather than ask again.
+QUESTION_NO_USER_MSG = (
+    "No user is available to answer questions in this session. Do not ask "
+    "again; proceed with your best judgment and state the assumptions you made."
+)
+QUESTION_UNANSWERED_MSG = (
+    "The user did not answer. Do not ask again; proceed with your best "
+    "judgment and state the assumptions you made."
+)
+
+
+class UserWaitClock:
+    """Measures how long a run has spent waiting on the user.
+
+    The run timeout guards against a stuck CLI, not a slow human: a question
+    or approval prompt left open for a few minutes must not use up the
+    budget of the run that is waiting for it. ``execute_command`` subtracts
+    the time spent inside ``waiting()`` from the elapsed time it compares
+    with ``claude_timeout_seconds``.
+    """
+
+    def __init__(self) -> None:
+        self._paused = 0.0
+        self._waiters = 0
+        self._since = 0.0
+
+    @staticmethod
+    def _now() -> float:
+        return asyncio.get_running_loop().time()
+
+    @contextlib.asynccontextmanager
+    async def waiting(self) -> AsyncIterator[None]:
+        if self._waiters == 0:
+            self._since = self._now()
+        self._waiters += 1
+        try:
+            yield
+        finally:
+            self._waiters -= 1
+            if self._waiters == 0:
+                self._paused += self._now() - self._since
+
+    @property
+    def is_waiting(self) -> bool:
+        return self._waiters > 0
+
+    def paused_seconds(self) -> float:
+        """Total time spent waiting, including a wait still in progress."""
+        if self._waiters:
+            return self._paused + (self._now() - self._since)
+        return self._paused
+
+
+async def _wait_with_user_pauses(
+    task: "asyncio.Future[Any]", timeout: float, clock: UserWaitClock
+) -> None:
+    """Wait for ``task``, timing out after ``timeout`` seconds of run time.
+
+    Time ``clock`` records as spent waiting on the user does not count.
+    Raises ``asyncio.TimeoutError`` like ``asyncio.wait_for``, without
+    cancelling ``task``.
+    """
+    start = asyncio.get_running_loop().time()
+    while True:
+        elapsed = asyncio.get_running_loop().time() - start - clock.paused_seconds()
+        remaining = timeout - elapsed
+        if remaining <= 0 and not clock.is_waiting:
+            raise asyncio.TimeoutError
+        # While the user is being waited on the budget is frozen; poll until
+        # the wait ends rather than sleeping past it.
+        done, _ = await asyncio.wait({task}, timeout=max(remaining, 1.0))
+        if done:
+            task.result()
+            return
+
+
+async def _answer_questions(
+    tool_input: Dict[str, Any],
+    question_callback: Optional[QuestionCallback],
+    clock: Optional[UserWaitClock],
+) -> Any:
+    """Resolve an AskUserQuestion call through ``question_callback``.
+
+    The SDK's documented mechanism: allow the call with ``updated_input``
+    holding the original ``questions`` plus an ``answers`` map, and the CLI
+    returns those answers to Claude as the tool result.
+    """
+    questions = tool_input.get("questions")
+    if (
+        question_callback is None
+        or not isinstance(questions, list)
+        or not questions
+        or not all(isinstance(q, dict) and q.get("question") for q in questions)
+    ):
+        return PermissionResultDeny(message=QUESTION_NO_USER_MSG)
+
+    try:
+        async with clock.waiting() if clock else contextlib.nullcontext():
+            answers = await question_callback(questions)
+    except Exception:
+        logger.exception("AskUserQuestion prompt failed")
+        return PermissionResultDeny(message=QUESTION_NO_USER_MSG)
+
+    if not answers:
+        logger.info("AskUserQuestion went unanswered")
+        return PermissionResultDeny(message=QUESTION_UNANSWERED_MSG)
+
+    logger.info("AskUserQuestion answered", question_count=len(answers))
+    return PermissionResultAllow(updated_input={**tool_input, "answers": answers})
+
 
 def _allow_rule_tool(rule: str) -> str:
     """Return the tool an allow rule applies to.
@@ -299,13 +421,15 @@ def _allow_rule_tool(rule: str) -> str:
 
 
 def _make_can_use_tool_callback(
-    security_validator: SecurityValidator,
+    security_validator: Optional[SecurityValidator],
     working_directory: Path,
     approved_directory: Path,
     approval_callback: Optional[
         Callable[[str, Dict[str, Any]], Awaitable[bool]]
     ] = None,
     approval_tool_names: FrozenSet[str] = frozenset(),
+    question_callback: Optional[QuestionCallback] = None,
+    wait_clock: Optional[UserWaitClock] = None,
 ) -> Any:
     """Create a can_use_tool callback for SDK-level tool permission validation.
 
@@ -314,6 +438,13 @@ def _make_can_use_tool_callback(
     If `approval_callback` is set, tools in `approval_tool_names` additionally
     require interactive human approval (e.g. via a Telegram Allow/Deny prompt)
     after the static checks pass.
+
+    ``AskUserQuestion`` calls are answered through ``question_callback``, or
+    denied with a "proceed without asking" message when there is none (a
+    webhook or scheduled run has nobody to ask). Time spent waiting on the
+    user is recorded on ``wait_clock`` so it does not count toward the run
+    timeout. Without a ``security_validator`` the boundary checks are
+    skipped.
     """
 
     async def can_use_tool(
@@ -323,8 +454,11 @@ def _make_can_use_tool_callback(
     ) -> Any:
         logger.debug("can_use_tool consulted", tool_name=tool_name)
 
+        if tool_name == ASK_USER_QUESTION_TOOL:
+            return await _answer_questions(tool_input, question_callback, wait_clock)
+
         # File path validation
-        if tool_name in FILE_TOOLS:
+        if security_validator is not None and tool_name in FILE_TOOLS:
             file_path = next(
                 (tool_input.get(key) for key in _FILE_PATH_KEYS if tool_input.get(key)),
                 None,
@@ -347,7 +481,7 @@ def _make_can_use_tool_callback(
                     return PermissionResultDeny(message=error or "Invalid file path")
 
         # Bash directory boundary validation
-        if tool_name in BASH_TOOLS:
+        if security_validator is not None and tool_name in BASH_TOOLS:
             command = tool_input.get("command", "")
             if command:
                 valid, error = check_bash_directory_boundary(
@@ -366,7 +500,8 @@ def _make_can_use_tool_callback(
 
         # Interactive human-in-the-loop approval for configured tools
         if approval_callback is not None and tool_name in approval_tool_names:
-            approved = await approval_callback(tool_name, tool_input)
+            async with wait_clock.waiting() if wait_clock else contextlib.nullcontext():
+                approved = await approval_callback(tool_name, tool_input)
             if not approved:
                 logger.info(
                     "can_use_tool denied by interactive approval",
@@ -422,8 +557,13 @@ class ClaudeSDKManager:
             Callable[[str, Dict[str, Any]], Awaitable[bool]]
         ] = None,
         effort: Optional[EffortLevel] = None,
+        question_callback: Optional[QuestionCallback] = None,
     ) -> ClaudeResponse:
-        """Execute Claude Code command via SDK."""
+        """Execute Claude Code command via SDK.
+
+        ``question_callback`` answers Claude's ``AskUserQuestion`` calls; runs
+        without one (webhooks, scheduled jobs) tell Claude nobody can answer.
+        """
         start_time = asyncio.get_event_loop().time()
 
         logger.info(
@@ -499,6 +639,11 @@ class ClaudeSDKManager:
                 )
 
             tools_to_strip: FrozenSet[str] = approval_tool_names_set
+            # AskUserQuestion is answered inside can_use_tool, so whenever
+            # that callback is wired the tool must not be pre-approved: an
+            # allowed call would reach Claude with no answers.
+            if self.security_validator or question_callback:
+                tools_to_strip = tools_to_strip | {ASK_USER_QUESTION_TOOL}
             if boundary_checks_active:
                 tools_to_strip = tools_to_strip | GUARDED_TOOLS
 
@@ -559,8 +704,10 @@ class ClaudeSDKManager:
                     mcp_config_path=str(self.config.mcp_config_path),
                 )
 
-            # Wire can_use_tool callback for preventive tool validation
-            if self.security_validator:
+            # Wire can_use_tool callback for preventive tool validation and
+            # for answering AskUserQuestion
+            wait_clock = UserWaitClock()
+            if self.security_validator or question_callback:
                 options.can_use_tool = _make_can_use_tool_callback(
                     security_validator=self.security_validator,
                     working_directory=working_directory,
@@ -571,6 +718,8 @@ class ClaudeSDKManager:
                         else None
                     ),
                     approval_tool_names=approval_tool_names_set,
+                    question_callback=question_callback,
+                    wait_clock=wait_clock,
                 )
 
             # Resume previous session if we have a session_id
@@ -692,9 +841,10 @@ class ClaudeSDKManager:
                 # Note: asyncio.TimeoutError is intentionally NOT retried —
                 # it reflects a user-configured hard limit.
                 try:
-                    await asyncio.wait_for(
-                        asyncio.shield(run_task),
+                    await _wait_with_user_pauses(
+                        run_task,
                         timeout=self.config.claude_timeout_seconds,
+                        clock=wait_clock,
                     )
                     break  # success — exit retry loop
                 except asyncio.CancelledError:
