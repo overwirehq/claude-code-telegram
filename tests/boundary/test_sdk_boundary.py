@@ -1189,6 +1189,35 @@ async def test_plan_mode_blocks_writes_until_the_plan_is_approved(
     assert late.asked_sdk and late.permitted
 
 
+async def test_plan_mode_and_the_allowlist_are_both_enforced(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """Both rules are PreToolUse hooks; neither may replace the other."""
+    fake_cli.script(
+        scripted(
+            _write("early.py", "toolu_01"),
+            tool_use("WebSearch", {"query": "x"}, tool_id="toolu_02"),
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="toolu_03"),
+            _write("late.py", "toolu_04"),
+            result(),
+        )
+    )
+
+    await make_manager(
+        project_dir, claude_allowed_tools=["Read", "Write"]
+    ).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve"), []),
+    )
+
+    early, late = _decisions(fake_cli, "Write")
+    assert early.outcome == "denied_by_hook"
+    assert fake_cli.last.decision_for("WebSearch").outcome == "denied_by_hook"
+    assert late.permitted
+
+
 async def test_plan_mode_claude_enters_itself_is_read_only_too(
     fake_cli: FakeCLI, project_dir: Path
 ) -> None:

@@ -1082,7 +1082,10 @@ class ClaudeSDKManager:
                 matcher="|".join(sorted(PLAN_BLOCKED_TOOLS)),
                 hooks=[_make_plan_mode_hook()],
             )
-            options.hooks = {"PreToolUse": [plan_mode_hook]}
+            # Shared with the allowlist hook below, which must add to this list:
+            # replacing it would let plan mode write files again.
+            pre_tool_use_hooks: List[HookMatcher] = [plan_mode_hook]
+            options.hooks = {"PreToolUse": pre_tool_use_hooks}
 
             # Pass MCP server configuration if enabled
             if self.config.enable_mcp and self.config.mcp_config_path:
@@ -1110,11 +1113,9 @@ class ClaudeSDKManager:
                         else ()
                     ),
                 )
-                options.hooks = {
-                    "PreToolUse": [
-                        HookMatcher(hooks=[_make_tool_allowlist_hook(tool_allowlist)])
-                    ]
-                }
+                pre_tool_use_hooks.append(
+                    HookMatcher(hooks=[_make_tool_allowlist_hook(tool_allowlist)])
+                )
 
             # Wire can_use_tool callback for preventive tool validation and
             # for answering AskUserQuestion
