@@ -260,3 +260,263 @@ class TestHandleToolApprovalCallback:
         # First result stands -- not overwritten by the second (late) click
         assert future.result() is True
         query.answer.assert_awaited_once_with("Already handled.", show_alert=False)
+
+
+# ---------------------------------------------------------------------------
+# "Allow for this session" (roadmap 1.4)
+# ---------------------------------------------------------------------------
+
+
+def _button_rows(bot):
+    markup = bot.send_message.await_args.kwargs["reply_markup"]
+    return [[b.callback_data for b in row] for row in markup.inline_keyboard]
+
+
+async def _answer(orchestrator, *, session: bool = False, approved: bool = True):
+    request_id = next(iter(orchestrator._pending_tool_approvals))
+    pending = orchestrator._pending_tool_approvals[request_id]
+    pending.allow_for_session = session
+    pending.future.set_result(approved)
+
+
+class TestAllowForSession:
+    async def test_no_session_button_without_grants(self, orchestrator):
+        """Callers that pass no grant set keep the two-button prompt."""
+        bot = _make_bot()
+        request_approval = orchestrator._make_tool_approval_callback(
+            user_id=100, chat_id=555, bot=bot, message_thread_id=None
+        )
+        task = asyncio.ensure_future(request_approval("Bash", {"command": "ls"}))
+        await asyncio.sleep(0)
+
+        rows = _button_rows(bot)
+        assert len(rows) == 1
+        assert all(not d.startswith("tapv:session:") for d in rows[0])
+
+        await _answer(orchestrator)
+        assert await task is True
+
+    async def test_session_button_names_the_command(self, orchestrator):
+        bot = _make_bot()
+        request_approval = orchestrator._make_tool_approval_callback(
+            user_id=100, chat_id=555, bot=bot, message_thread_id=None, grants=set()
+        )
+        task = asyncio.ensure_future(
+            request_approval("Bash", {"command": "git status"})
+        )
+        await asyncio.sleep(0)
+
+        markup = bot.send_message.await_args.kwargs["reply_markup"]
+        session_button = markup.inline_keyboard[1][0]
+        assert session_button.callback_data.startswith("tapv:session:")
+        assert "git …" in session_button.text
+
+        await _answer(orchestrator)
+        await task
+
+    async def test_compound_command_gets_no_session_button(self, orchestrator):
+        bot = _make_bot()
+        request_approval = orchestrator._make_tool_approval_callback(
+            user_id=100, chat_id=555, bot=bot, message_thread_id=None, grants=set()
+        )
+        task = asyncio.ensure_future(
+            request_approval("Bash", {"command": "git status && rm -rf x"})
+        )
+        await asyncio.sleep(0)
+
+        assert len(_button_rows(bot)) == 1
+
+        await _answer(orchestrator)
+        await task
+
+    async def test_session_grant_skips_later_prompts(self, orchestrator):
+        grants: set = set()
+        on_grant = AsyncMock()
+        bot = _make_bot()
+        request_approval = orchestrator._make_tool_approval_callback(
+            user_id=100,
+            chat_id=555,
+            bot=bot,
+            message_thread_id=None,
+            grants=grants,
+            on_grant=on_grant,
+        )
+
+        task = asyncio.ensure_future(
+            request_approval("Bash", {"command": "git status"})
+        )
+        await asyncio.sleep(0)
+        await _answer(orchestrator, session=True)
+        assert await task is True
+
+        assert grants == {"Bash(git:*)"}
+        on_grant.assert_awaited_once_with("Bash(git:*)")
+
+        # Same command prefix: allowed with no new prompt
+        assert await request_approval("Bash", {"command": "git log -3"}) is True
+        assert bot.send_message.await_count == 1
+
+        # A different command still prompts
+        task = asyncio.ensure_future(request_approval("Bash", {"command": "make"}))
+        await asyncio.sleep(0)
+        assert bot.send_message.await_count == 2
+        await _answer(orchestrator, approved=False)
+        assert await task is False
+        assert grants == {"Bash(git:*)"}
+
+    async def test_plain_allow_grants_nothing(self, orchestrator):
+        grants: set = set()
+        on_grant = AsyncMock()
+        bot = _make_bot()
+        request_approval = orchestrator._make_tool_approval_callback(
+            user_id=100,
+            chat_id=555,
+            bot=bot,
+            message_thread_id=None,
+            grants=grants,
+            on_grant=on_grant,
+        )
+
+        task = asyncio.ensure_future(request_approval("Write", {"file_path": "a"}))
+        await asyncio.sleep(0)
+        await _answer(orchestrator)
+        assert await task is True
+
+        assert grants == set()
+        on_grant.assert_not_awaited()
+
+    async def test_timeout_auto_allow_grants_nothing(self, orchestrator):
+        orchestrator.settings.interactive_tool_approval_timeout_seconds = 0
+        orchestrator.settings.interactive_tool_approval_timeout_action = "allow"
+        grants: set = set()
+        request_approval = orchestrator._make_tool_approval_callback(
+            user_id=100,
+            chat_id=555,
+            bot=_make_bot(),
+            message_thread_id=None,
+            grants=grants,
+        )
+
+        assert await request_approval("Write", {"file_path": "a"}) is True
+        assert grants == set()
+
+    async def test_persist_failure_keeps_the_grant_for_the_run(self, orchestrator):
+        grants: set = set()
+        on_grant = AsyncMock(side_effect=RuntimeError("db locked"))
+        bot = _make_bot()
+        request_approval = orchestrator._make_tool_approval_callback(
+            user_id=100,
+            chat_id=555,
+            bot=bot,
+            message_thread_id=None,
+            grants=grants,
+            on_grant=on_grant,
+        )
+
+        task = asyncio.ensure_future(request_approval("Write", {"file_path": "a"}))
+        await asyncio.sleep(0)
+        await _answer(orchestrator, session=True)
+
+        assert await task is True
+        assert grants == {"Write"}
+
+    async def test_session_click_is_recorded(self, orchestrator):
+        future: "asyncio.Future[bool]" = asyncio.get_event_loop().create_future()
+        pending = PendingToolApproval(user_id=100, future=future)
+        orchestrator._pending_tool_approvals["abc123"] = pending
+
+        query = TestHandleToolApprovalCallback()._query("tapv:session:abc123", 100)
+        update = MagicMock()
+        update.callback_query = query
+
+        await orchestrator._handle_tool_approval_callback(update, MagicMock())
+
+        assert future.result() is True
+        assert pending.allow_for_session is True
+        query.answer.assert_awaited_once_with(
+            "Allowed for this session", show_alert=False
+        )
+        query.edit_message_text.assert_awaited_once_with(
+            "✅ Allowed for this session", reply_markup=None
+        )
+
+    async def test_grant_does_not_bypass_path_validation(self, orchestrator, tmp_path):
+        """A session grant for Write skips the prompt, never the boundary check.
+
+        This is why grants live in the bot and are not CLI allow rules: the
+        approval callback only runs after can_use_tool's checks have passed.
+        """
+        from claude_agent_sdk import (
+            PermissionResultAllow,
+            PermissionResultDeny,
+            ToolPermissionContext,
+        )
+
+        from src.claude.sdk_integration import _make_can_use_tool_callback
+        from src.security.validators import SecurityValidator
+
+        bot = _make_bot()
+        request_approval = orchestrator._make_tool_approval_callback(
+            user_id=100,
+            chat_id=555,
+            bot=bot,
+            message_thread_id=None,
+            grants={"Write"},
+        )
+        can_use_tool = _make_can_use_tool_callback(
+            security_validator=SecurityValidator(tmp_path),
+            working_directory=tmp_path,
+            approved_directory=tmp_path,
+            approval_callback=request_approval,
+            approval_tool_names=frozenset({"Write"}),
+        )
+        ctx = ToolPermissionContext(signal=None, suggestions=[])
+
+        inside = await can_use_tool(
+            "Write", {"file_path": str(tmp_path / "ok.py"), "content": ""}, ctx
+        )
+        outside = await can_use_tool(
+            "Write", {"file_path": "/etc/evil.py", "content": ""}, ctx
+        )
+
+        assert isinstance(inside, PermissionResultAllow)
+        assert isinstance(outside, PermissionResultDeny)
+        bot.send_message.assert_not_awaited()
+
+
+class TestSessionGrantStorageHelpers:
+    async def test_load_returns_stored_rules(self):
+        storage = MagicMock()
+        storage.tool_grants.get_rules = AsyncMock(return_value=["Write"])
+        rules = await MessageOrchestrator._load_session_grants(storage, "s1")
+        assert rules == {"Write"}
+        storage.tool_grants.get_rules.assert_awaited_once_with("s1")
+
+    async def test_load_without_session_or_storage_is_empty(self):
+        storage = MagicMock()
+        storage.tool_grants.get_rules = AsyncMock(return_value=["Write"])
+        assert await MessageOrchestrator._load_session_grants(storage, None) == set()
+        assert await MessageOrchestrator._load_session_grants(None, "s1") == set()
+        storage.tool_grants.get_rules.assert_not_awaited()
+
+    async def test_load_failure_is_empty(self):
+        storage = MagicMock()
+        storage.tool_grants.get_rules = AsyncMock(side_effect=RuntimeError("boom"))
+        assert await MessageOrchestrator._load_session_grants(storage, "s1") == set()
+
+    async def test_save_writes_under_final_session_id(self):
+        storage = MagicMock()
+        storage.tool_grants.add_rules = AsyncMock()
+        await MessageOrchestrator._save_session_grants(
+            storage, "s2", 100, {"Write", "Bash(git:*)"}
+        )
+        storage.tool_grants.add_rules.assert_awaited_once_with(
+            "s2", 100, ["Bash(git:*)", "Write"]
+        )
+
+    async def test_save_skips_empty_and_swallows_errors(self):
+        storage = MagicMock()
+        storage.tool_grants.add_rules = AsyncMock(side_effect=RuntimeError("boom"))
+        await MessageOrchestrator._save_session_grants(storage, "s2", 100, set())
+        storage.tool_grants.add_rules.assert_not_awaited()
+        await MessageOrchestrator._save_session_grants(storage, "s2", 100, {"Write"})

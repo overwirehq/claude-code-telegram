@@ -310,6 +310,22 @@ class DatabaseManager:
                     ON project_threads(project_slug);
                 """,
             ),
+            (
+                5,
+                """
+                -- "Allow for this session" grants from tool-approval prompts.
+                -- Keyed by Claude session id, so /new (a new session) starts
+                -- with none. No foreign key: a new session's grants are
+                -- written before or after its sessions row exists.
+                CREATE TABLE IF NOT EXISTS session_tool_grants (
+                    session_id TEXT NOT NULL,
+                    rule TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (session_id, rule)
+                );
+                """,
+            ),
         ]
 
     async def _init_pool(self):

@@ -8,7 +8,7 @@ Features:
 
 import json
 from datetime import UTC, datetime
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 import structlog
 
@@ -226,6 +226,55 @@ class SessionRepository:
             )
             rows = await cursor.fetchall()
             return [SessionModel.from_row(row) for row in rows]
+
+
+class SessionToolGrantRepository:
+    """Tool-approval grants from "Allow for this session", per Claude session."""
+
+    def __init__(self, db_manager: DatabaseManager):
+        """Initialize repository."""
+        self.db = db_manager
+
+    async def get_rules(self, session_id: str) -> List[str]:
+        """Return the rules granted for a session."""
+        async with self.db.get_connection() as conn:
+            cursor = await conn.execute(
+                "SELECT rule FROM session_tool_grants WHERE session_id = ?",
+                (session_id,),
+            )
+            rows = await cursor.fetchall()
+            return [row[0] for row in rows]
+
+    async def add_rules(
+        self, session_id: str, user_id: int, rules: Iterable[str]
+    ) -> None:
+        """Record grants for a session; already-granted rules are kept as is."""
+        params = [(session_id, rule, user_id) for rule in rules]
+        if not params:
+            return
+        async with self.db.get_connection() as conn:
+            await conn.executemany(
+                """
+                INSERT OR IGNORE INTO session_tool_grants (session_id, rule, user_id)
+                VALUES (?, ?, ?)
+            """,
+                params,
+            )
+            await conn.commit()
+
+    async def cleanup_inactive_grants(self) -> int:
+        """Delete grants of sessions marked inactive (they are not resumed)."""
+        async with self.db.get_connection() as conn:
+            cursor = await conn.execute(
+                """
+                DELETE FROM session_tool_grants
+                WHERE session_id IN (
+                    SELECT session_id FROM sessions WHERE is_active = FALSE
+                )
+            """
+            )
+            await conn.commit()
+            return cursor.rowcount
 
 
 class ProjectThreadRepository:
