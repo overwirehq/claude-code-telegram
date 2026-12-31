@@ -13,7 +13,12 @@ from typing import Any, Dict, List
 
 import pytest
 
-from src.claude.sdk_integration import ClaudeResponse, ClaudeSDKManager, StreamUpdate
+from src.claude.sdk_integration import (
+    ClaudeResponse,
+    ClaudeSDKManager,
+    PlanDecision,
+    StreamUpdate,
+)
 from src.config.settings import Settings
 from src.security.validators import SecurityValidator
 from tests.live.conftest import MODEL
@@ -178,3 +183,110 @@ async def test_answers_reach_claude(project_dir: Path, marker: str) -> None:
 
     assert asked, "AskUserQuestion never reached the question callback"
     assert choice in response.content
+
+
+# --------------------------------------------------------------------------
+# Plan mode (roadmap 1.2): what only the real CLI can confirm -- that it puts
+# the plan in ExitPlanMode's input, acts on revision feedback, and, once the
+# plan is approved, still sends edits through can_use_tool.
+# --------------------------------------------------------------------------
+
+
+async def test_approved_plan_is_carried_out(project_dir: Path, marker: str) -> None:
+    plans: List[str] = []
+    target = project_dir / "app" / f"{marker}.txt"
+
+    async def review(plan: str) -> PlanDecision:
+        plans.append(plan)
+        return PlanDecision("approve")
+
+    await manager(project_dir, claude_max_turns=12).execute_command(
+        f"Create the file app/{marker}.txt containing the text {marker}. "
+        "Keep the plan to one step.",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=review,
+    )
+
+    assert plans, "ExitPlanMode never reached the plan callback"
+    assert plans[0].strip(), "the CLI sent ExitPlanMode without the plan text"
+    assert target.exists()
+
+
+async def test_revised_plan_is_resubmitted(project_dir: Path, marker: str) -> None:
+    plans: List[str] = []
+    revised = project_dir / "app" / f"{marker}-v2.txt"
+
+    async def review(plan: str) -> PlanDecision:
+        plans.append(plan)
+        if len(plans) == 1:
+            return PlanDecision("revise", f"Name the file app/{marker}-v2.txt instead.")
+        return PlanDecision("approve")
+
+    await manager(project_dir, claude_max_turns=15).execute_command(
+        f"Create the file app/{marker}.txt containing the text {marker}. "
+        "Keep the plan to one step.",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=review,
+    )
+
+    assert len(plans) >= 2, "Claude did not resubmit after the revision"
+    # What the model writes in the revised plan varies; what it builds must
+    # follow the feedback.
+    assert revised.exists()
+    assert not (project_dir / "app" / f"{marker}.txt").exists()
+
+
+async def test_cancelled_plan_changes_nothing(project_dir: Path, marker: str) -> None:
+    plans: List[str] = []
+
+    async def review(plan: str) -> PlanDecision:
+        plans.append(plan)
+        return PlanDecision("cancel")
+
+    await manager(project_dir, claude_max_turns=12).execute_command(
+        f"Create the file app/{marker}.txt containing the text {marker}. "
+        "Keep the plan to one step.",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=review,
+    )
+
+    assert plans
+    assert not (project_dir / "app" / f"{marker}.txt").exists()
+
+
+async def test_edits_after_plan_approval_still_reach_can_use_tool(
+    project_dir: Path, marker: str
+) -> None:
+    """After approval the CLI leaves plan mode by itself; the setMode update
+    pins the mode it lands in to "default", so a Write still produces a
+    can_use_tool request -- here, the interactive approval prompt -- instead
+    of being auto-approved as it would be under acceptEdits."""
+    asked: List[str] = []
+    target = project_dir / "app" / f"{marker}.txt"
+
+    async def review(plan: str) -> PlanDecision:
+        return PlanDecision("approve")
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    await manager(
+        project_dir,
+        claude_max_turns=12,
+        interactive_tool_approval=True,
+        interactive_tool_approval_tools=["Write", "Edit"],
+    ).execute_command(
+        f"Create the file app/{marker}.txt containing the text {marker}, using "
+        "the Write tool. Keep the plan to one step.",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=review,
+        approval_callback=approval,
+    )
+
+    assert target.exists()
+    assert "Write" in asked, "the post-approval Write skipped can_use_tool"

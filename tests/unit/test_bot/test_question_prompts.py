@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from telegram import Update
 
-from src.bot.question_prompts import QuestionPrompter
+from src.bot.question_prompts import QuestionPrompter, _plan_chunks
 from src.bot.update_processor import StopAwareUpdateProcessor
+from src.claude.sdk_integration import PlanDecision
 
 CHAT, USER, OTHER_USER = 100, 7, 8
 
@@ -465,3 +466,118 @@ async def test_claim_that_finds_the_question_closed_runs_under_the_lock() -> Non
     orchestrator.questions._claims.clear()
     await orchestrator.agentic_text(_typed("plain"), MagicMock())
     assert seen_locked == [True, False]
+
+
+# --------------------------------------------------------------------------
+# Plan review (roadmap 1.2)
+# --------------------------------------------------------------------------
+
+
+def _start_review(
+    prompter: QuestionPrompter,
+    bot: FakeBot,
+    plan: str = "## Plan\n1. Do it",
+    interrupt_event: Optional[asyncio.Event] = None,
+) -> "asyncio.Task[Optional[PlanDecision]]":
+    return asyncio.ensure_future(
+        prompter.review_plan(
+            plan,
+            bot=bot,
+            user_id=USER,
+            chat_id=CHAT,
+            message_thread_id=None,
+            interrupt_event=interrupt_event,
+        )
+    )
+
+
+async def _review_prompt(bot: FakeBot) -> Dict[str, Any]:
+    """Wait until the Approve/Cancel prompt (the one with buttons) is sent."""
+    for _ in range(100):
+        if bot.sent and bot.sent[-1].get("reply_markup") is not None:
+            return bot.sent[-1]
+        await asyncio.sleep(0.01)
+    raise AssertionError("no plan prompt was sent")
+
+
+async def test_plan_is_shown_then_approved(
+    prompter: QuestionPrompter, bot: FakeBot
+) -> None:
+    task = _start_review(prompter, bot, "## Steps\n1. Add **users** table")
+    prompt = await _review_prompt(bot)
+
+    plan_message = bot.sent[0]
+    assert "<b>users</b>" in plan_message["text"]
+    assert plan_message.get("reply_markup") is None
+    buttons = _buttons(prompt)
+    assert set(buttons) == {"✅ Approve", "❌ Cancel", "✏️ Revise…"}
+
+    await prompter.handle_callback(_press(buttons["✅ Approve"]), MagicMock())
+
+    assert await task == PlanDecision("approve")
+
+
+async def test_typed_message_sends_the_plan_back(
+    prompter: QuestionPrompter, bot: FakeBot
+) -> None:
+    task = _start_review(prompter, bot)
+    prompt = await _review_prompt(bot)
+
+    hint = _press(_buttons(prompt)["✏️ Revise…"])
+    await prompter.handle_callback(hint, MagicMock())
+    assert "what to change" in hint.callback_query.answer.await_args.args[0]
+    assert not task.done()
+
+    assert prompter.take_answer(_typed("Use SQLite instead"))
+
+    assert await task == PlanDecision("revise", "Use SQLite instead")
+    final = bot.messages[-1].edit_text.await_args.args[0]
+    assert "Sent back for revision" in final
+
+
+async def test_cancel_button_cancels(prompter: QuestionPrompter, bot: FakeBot) -> None:
+    task = _start_review(prompter, bot)
+    buttons = _buttons(await _review_prompt(bot))
+
+    await prompter.handle_callback(_press(buttons["❌ Cancel"]), MagicMock())
+
+    assert await task == PlanDecision("cancel")
+    assert "Cancelled" in bot.messages[-1].edit_text.await_args.args[0]
+
+
+async def test_plan_review_timeout_returns_none(bot: FakeBot) -> None:
+    prompter = QuestionPrompter(timeout_seconds=5, plan_timeout_seconds=0.05)
+
+    assert await _start_review(prompter, bot) is None
+    assert "nothing was changed" in bot.messages[-1].edit_text.await_args.args[0]
+
+
+async def test_empty_plan_is_still_reviewable(
+    prompter: QuestionPrompter, bot: FakeBot
+) -> None:
+    task = _start_review(prompter, bot, "   ")
+    buttons = _buttons(await _review_prompt(bot))
+
+    assert "empty plan" in bot.sent[0]["text"]
+    await prompter.handle_callback(_press(buttons["❌ Cancel"]), MagicMock())
+    assert await task == PlanDecision("cancel")
+
+
+def test_long_plans_split_without_breaking_code_fences() -> None:
+    plan = "intro\n```python\n" + "\n".join(f"x = {i}" for i in range(400)) + "\n```"
+
+    chunks = _plan_chunks(plan, limit=500)
+
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 500 + len("\n```") for chunk in chunks)
+    for chunk in chunks:
+        assert chunk.count("```") % 2 == 0, chunk
+    assert chunks[1].startswith("```python")
+    # Nothing is lost apart from the added fence lines.
+    body = "\n".join(chunks).replace("```\n```python\n", "")
+    assert body == plan
+
+
+def test_overlong_lines_are_wrapped() -> None:
+    chunks = _plan_chunks("y" * 1200, limit=500)
+    assert [len(c) for c in chunks] == [500, 500, 200]

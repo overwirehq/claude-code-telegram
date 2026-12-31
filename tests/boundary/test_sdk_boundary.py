@@ -15,16 +15,20 @@ PR as the fix.
 
 import asyncio
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
 from src.claude.exceptions import ClaudeMCPError, ClaudeTimeoutError
 from src.claude.sdk_integration import (
     GUARDED_TOOLS,
+    PLAN_MISSING_MSG,
+    PLAN_MODE_EDIT_MSG,
+    PLAN_REJECTED_MSG,
     QUESTION_NO_USER_MSG,
     QUESTION_UNANSWERED_MSG,
     TASK_STOPPED_MSG,
+    PlanDecision,
     StreamUpdate,
 )
 from tests.boundary.conftest import make_manager
@@ -728,3 +732,311 @@ async def test_waiting_for_approval_does_not_count_toward_the_timeout(
 
     assert fake_cli.last.decision_for("Edit").permitted
     assert response.content == "done"
+
+
+# --------------------------------------------------------------------------
+# Plan mode (roadmap 1.2)
+# --------------------------------------------------------------------------
+
+_PLAN = "1. Add a `users` table\n2. Write the migration\n3. Test it"
+
+
+def _exit_plan(**tool_input: Any) -> Dict[str, Any]:
+    return scripted(
+        tool_use("ExitPlanMode", tool_input or {"plan": _PLAN}),
+        text("ok"),
+        result(),
+    )
+
+
+def _verdict(decision: Optional[PlanDecision], seen: Optional[List[str]] = None):
+    async def review(plan: str) -> Optional[PlanDecision]:
+        if seen is not None:
+            seen.append(plan)
+        return decision
+
+    return review
+
+
+async def test_plan_run_starts_in_plan_mode(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    fake_cli.script(scripted(text("exploring"), result()))
+
+    await make_manager(project_dir).execute_command(
+        "add users", project_dir, permission_mode="plan"
+    )
+
+    assert fake_cli.last.flag("--permission-mode") == "plan"
+
+
+async def test_approving_a_plan_switches_the_session_to_default_mode(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    seen: List[str] = []
+    fake_cli.script(_exit_plan())
+
+    await make_manager(
+        project_dir, claude_allowed_tools=["Read", "ExitPlanMode"]
+    ).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve"), seen),
+    )
+
+    assert "ExitPlanMode" not in fake_cli.last.allowed_rules
+    assert seen == [_PLAN]
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.asked_sdk and decision.permitted
+    # "default", not acceptEdits: guarded tools keep going through
+    # can_use_tool, so the boundary checks still apply after approval.
+    assert decision.updated_permissions == [
+        {"type": "setMode", "mode": "default", "destination": "session"}
+    ]
+
+
+async def test_revision_feedback_goes_back_to_claude(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    fake_cli.script(_exit_plan())
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("revise", "Use SQLite, not Postgres")),
+    )
+
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.denied and not decision.interrupt
+    assert "Use SQLite, not Postgres" in (decision.message or "")
+    assert "call ExitPlanMode again" in (decision.message or "")
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    [PlanDecision("cancel"), None, PlanDecision("revise", "")],
+    ids=["cancel", "no-answer", "empty-revision"],
+)
+async def test_an_unapproved_plan_stops_the_run(
+    fake_cli: FakeCLI, project_dir: Path, verdict: Optional[PlanDecision]
+) -> None:
+    fake_cli.script(_exit_plan())
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(verdict),
+    )
+
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.denied and decision.interrupt
+    assert decision.message == PLAN_REJECTED_MSG
+
+
+async def test_a_crashing_plan_prompt_fails_closed(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    async def broken(plan: str) -> PlanDecision:
+        raise RuntimeError("telegram is down")
+
+    fake_cli.script(_exit_plan())
+    await make_manager(project_dir).execute_command(
+        "add users", project_dir, permission_mode="plan", plan_callback=broken
+    )
+
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.denied and decision.interrupt
+
+
+async def test_runs_without_a_reviewer_keep_the_cli_behaviour(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """Webhook and scheduled runs have nobody to approve a plan."""
+    fake_cli.script(_exit_plan())
+
+    await make_manager(project_dir).execute_command("nightly", project_dir)
+
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.permitted and decision.updated_permissions is None
+
+
+async def test_plan_is_read_from_the_plans_directory_only(
+    fake_cli: FakeCLI,
+    project_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    plans = home / ".claude" / "plans"
+    plans.mkdir(parents=True)
+    (plans / "plan.md").write_text("plan from file")
+    secret = home / ".claude" / "settings.md"
+    secret.write_text("not a plan")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    seen: List[str] = []
+    fake_cli.script(
+        scripted(
+            tool_use("ExitPlanMode", {"planFilePath": str(plans / "plan.md")}),
+            tool_use("ExitPlanMode", {"planFilePath": str(secret)}, tool_id="toolu_02"),
+            result(),
+        )
+    )
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("revise", "again"), seen),
+    )
+
+    # The file outside the plans directory is ignored, leaving no plan, so
+    # that call is bounced back without reaching the user.
+    assert seen == ["plan from file"]
+    second = fake_cli.last.decisions[-1]
+    assert second.denied and second.message == PLAN_MISSING_MSG
+
+
+@pytest.mark.parametrize("tool_input", [{}, {"plan": "   "}], ids=["none", "blank"])
+async def test_a_plan_without_text_goes_back_to_claude(
+    fake_cli: FakeCLI, project_dir: Path, tool_input: Dict[str, Any]
+) -> None:
+    """Claude sometimes calls ExitPlanMode before writing its plan file."""
+    seen: List[str] = []
+    fake_cli.script(
+        scripted(tool_use("ExitPlanMode", tool_input), text("ok"), result())
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve"), seen),
+    )
+
+    assert seen == []
+    decision = fake_cli.last.decision_for("ExitPlanMode")
+    assert decision.denied and not decision.interrupt
+    assert decision.message == PLAN_MISSING_MSG
+
+
+# --------------------------------------------------------------------------
+# Plan mode is read-only until the plan is approved
+# --------------------------------------------------------------------------
+
+
+def _write(name: str, tool_id: str) -> Dict[str, Any]:
+    return tool_use(
+        "Write", {"file_path": f"app/{name}", "content": "x"}, tool_id=tool_id
+    )
+
+
+def _decisions(fake_cli: FakeCLI, tool_name: str) -> List[Any]:
+    return [d for d in fake_cli.last.decisions if d.tool_name == tool_name]
+
+
+async def test_plan_mode_blocks_writes_until_the_plan_is_approved(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """The CLI sends a Write in plan mode to can_use_tool, which would allow
+    any path inside the project; the bot's hook has to refuse it."""
+    seen: List[str] = []
+    fake_cli.script(
+        scripted(
+            _write("early.py", "toolu_01"),
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="toolu_02"),
+            _write("late.py", "toolu_03"),
+            text("done"),
+            result(),
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve"), seen),
+    )
+
+    early, late = _decisions(fake_cli, "Write")
+    assert early.outcome == "denied_by_hook"
+    assert early.message == PLAN_MODE_EDIT_MSG
+    assert seen == [_PLAN]
+    assert late.asked_sdk and late.permitted
+
+
+async def test_plan_mode_claude_enters_itself_is_read_only_too(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    fake_cli.script(
+        scripted(
+            _write("before.py", "toolu_01"),
+            tool_use("EnterPlanMode", {}, tool_id="toolu_02"),
+            _write("during.py", "toolu_03"),
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="toolu_04"),
+            _write("after.py", "toolu_05"),
+            result(),
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        plan_callback=_verdict(PlanDecision("approve")),
+    )
+
+    before, during, after = _decisions(fake_cli, "Write")
+    assert before.permitted
+    assert during.outcome == "denied_by_hook"
+    assert after.permitted
+
+
+async def test_a_plan_sent_back_for_revision_stays_read_only(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    fake_cli.script(
+        scripted(
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="toolu_01"),
+            tool_use(
+                "Edit",
+                {"file_path": "app/main.py", "old_string": "a", "new_string": "b"},
+                tool_id="toolu_02",
+            ),
+            result(),
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("revise", "smaller")),
+    )
+
+    assert fake_cli.last.decision_for("Edit").outcome == "denied_by_hook"
+
+
+async def test_the_plan_file_stays_writable_in_plan_mode(
+    fake_cli: FakeCLI,
+    project_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".claude" / "plans").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    plan_file = home / ".claude" / "plans" / "plan.md"
+    fake_cli.script(
+        scripted(
+            tool_use("Write", {"file_path": str(plan_file), "content": _PLAN}),
+            result(),
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "add users", project_dir, permission_mode="plan"
+    )
+
+    assert fake_cli.last.decision_for("Write").permitted

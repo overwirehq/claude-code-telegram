@@ -98,6 +98,16 @@ class Settings(BaseSettings):
         ),
     )
 
+    plan_approval_timeout_seconds: int = Field(
+        900,
+        gt=0,
+        description=(
+            "Seconds to wait for the user to approve, revise or cancel a plan "
+            "Claude submits in plan mode before cancelling it. Not counted "
+            "toward CLAUDE_TIMEOUT_SECONDS"
+        ),
+    )
+
     # Claude settings
     claude_binary_path: Optional[str] = Field(
         None, description="Path to Claude CLI binary (deprecated)"
