@@ -1065,7 +1065,10 @@ class MessageOrchestrator:
         if skipped_lock:
             # It arrived as an answer and skipped the sequential lock, but the
             # question closed first (timeout, Stop, a button). As a new
-            # prompt it has to queue like any other message.
+            # prompt it has to queue like any other message. Its claim goes
+            # first: held through the run, it would keep typed answers to that
+            # run's own questions waiting behind the lock.
+            self.questions.release_answer(update)
             async with self.sequential_lock:
                 await self._agentic_text_run(update, context)
             return

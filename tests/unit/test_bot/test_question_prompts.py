@@ -468,6 +468,61 @@ async def test_claim_that_finds_the_question_closed_runs_under_the_lock() -> Non
     assert seen_locked == [True, False]
 
 
+async def test_run_started_by_a_late_answer_can_be_answered_in_text(
+    bot: FakeBot,
+) -> None:
+    """A message whose question closed before its handler ran becomes a new
+    run. It must not keep its claim, or a typed answer to that run's own
+    question would queue behind the run that is waiting for it."""
+    from src.bot.orchestrator import MessageOrchestrator
+
+    settings = MagicMock()
+    settings.ask_user_question_timeout_seconds = 5
+    orchestrator = MessageOrchestrator(settings, {})
+    questions = orchestrator.questions
+    processor = StopAwareUpdateProcessor(
+        claim_message=questions.claim_answer,
+        release_message=questions.release_answer,
+        sequential_lock=orchestrator.sequential_lock,
+    )
+    answers: List[Any] = []
+
+    async def asking_run(update: Any, context: Any) -> None:
+        answers.append(
+            await questions.ask(
+                [OPEN], bot=bot, user_id=USER, chat_id=CHAT, message_thread_id=None
+            )
+        )
+
+    orchestrator._agentic_text_run = asking_run
+
+    late, answer = _typed("too late"), _typed("billing-api")
+    late_run_may_start = asyncio.Event()
+
+    async def handle_late() -> None:
+        await late_run_may_start.wait()
+        await orchestrator.agentic_text(late, MagicMock())
+
+    first_question = _start(questions, bot, [OPEN])
+    await bot.next_question()
+    late_task = asyncio.ensure_future(processor.do_process_update(late, handle_late()))
+    await asyncio.sleep(0)
+    assert questions.holds_claim(late)
+    first_question.cancel()  # the first question closes unanswered
+    await asyncio.gather(first_question, return_exceptions=True)
+
+    late_run_may_start.set()
+    await bot.next_question()
+    await asyncio.wait_for(
+        processor.do_process_update(
+            answer, orchestrator.agentic_text(answer, MagicMock())
+        ),
+        1,
+    )
+    await asyncio.wait_for(late_task, 1)
+    assert answers == [{OPEN["question"]: "billing-api"}]
+
+
 # --------------------------------------------------------------------------
 # Plan review (roadmap 1.2)
 # --------------------------------------------------------------------------
