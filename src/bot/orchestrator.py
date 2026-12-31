@@ -6,12 +6,13 @@ delegates to existing full-featured handlers.
 """
 
 import asyncio
+import functools
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 import structlog
 from telegram import (
@@ -30,10 +31,11 @@ from telegram.ext import (
     filters,
 )
 
-from ..claude.sdk_integration import StreamUpdate
+from ..claude.sdk_integration import PlanCallback, QuestionCallback, StreamUpdate
 from ..config.settings import Settings
 from ..projects import PrivateTopicsUnavailableError
 from .commands import effort_command, restart_command, sync_threads
+from .question_prompts import QuestionPrompter
 from .utils.draft_streamer import DraftStreamer, generate_draft_id
 from .utils.effort import EFFORT_LEVELS, EFFORT_STATE_KEY, get_effort
 from .utils.error_messages import _format_error_message
@@ -43,7 +45,20 @@ from .utils.image_extractor import (
     should_send_as_photo,
     validate_image_path,
 )
+from .utils.permission_mode import (
+    MODE_DESCRIPTIONS,
+    PERMISSION_MODE_STATE_KEY,
+    ConversationMode,
+    available_modes,
+    get_permission_mode,
+    parse_mode,
+    restore_permission_mode,
+    run_modes,
+    set_permission_mode,
+    stored_permission_mode,
+)
 from .utils.quote_prompt import build_user_prompt
+from .utils.tool_grants import describe_rule, grant_rule, is_granted
 from .utils.working_directory import _update_working_directory_from_claude_response
 
 logger = structlog.get_logger()
@@ -109,12 +124,17 @@ _TOOL_ICONS: Dict[str, str] = {
     "LS": "\U0001f4c2",
     "Task": "\U0001f9e0",
     "TaskOutput": "\U0001f9e0",
+    "TaskStop": "\U0001f9e0",
+    "BashOutput": "\U0001f4bb",
+    "KillShell": "\U0001f4bb",
     "WebFetch": "\U0001f310",
     "WebSearch": "\U0001f310",
     "NotebookRead": "\U0001f4d3",
     "NotebookEdit": "\U0001f4d3",
     "TodoRead": "\u2611\ufe0f",
     "TodoWrite": "\u2611\ufe0f",
+    "AskUserQuestion": "\u2753",
+    "ExitPlanMode": "\U0001f4cb",
 }
 
 
@@ -139,6 +159,8 @@ class PendingToolApproval:
 
     user_id: int
     future: "asyncio.Future[bool]"
+    # Set by the "Allow for this session" button before the future resolves.
+    allow_for_session: bool = False
 
 
 class MessageOrchestrator:
@@ -149,7 +171,15 @@ class MessageOrchestrator:
         self.deps = deps
         self._active_requests: Dict[int, ActiveRequest] = {}
         self._pending_tool_approvals: Dict[str, PendingToolApproval] = {}
+        self.questions = QuestionPrompter(
+            timeout_seconds=settings.ask_user_question_timeout_seconds,
+            plan_timeout_seconds=settings.plan_approval_timeout_seconds,
+        )
         self._known_commands: frozenset[str] = frozenset()
+        # The update processor's sequential lock (see core.py): one regular
+        # update at a time. A typed answer skips it, so one that finds its
+        # question already closed takes it here before starting a run.
+        self.sequential_lock = asyncio.Lock()
 
     def _inject_deps(self, handler: Callable) -> Callable:  # type: ignore[type-arg]
         """Wrap handler to inject dependencies into context.bot_data."""
@@ -254,6 +284,7 @@ class MessageOrchestrator:
             context.user_data[EFFORT_STATE_KEY] = effort
         else:
             context.user_data.pop(EFFORT_STATE_KEY, None)
+        restore_permission_mode(context, state.get(PERMISSION_MODE_STATE_KEY))
         context.user_data["_thread_context"] = {
             "chat_id": chat.id,
             "message_thread_id": message_thread_id,
@@ -283,6 +314,7 @@ class MessageOrchestrator:
             "current_directory": str(current_dir),
             "claude_session_id": context.user_data.get("claude_session_id"),
             EFFORT_STATE_KEY: get_effort(context),
+            PERMISSION_MODE_STATE_KEY: stored_permission_mode(context),
             "project_slug": thread_context["project_slug"],
         }
 
@@ -346,6 +378,8 @@ class MessageOrchestrator:
             ("status", self.agentic_status),
             ("verbose", self.agentic_verbose),
             ("effort", effort_command),
+            ("mode", self.agentic_mode_command),
+            ("plan", self.agentic_plan),
             ("repo", self.agentic_repo),
             ("restart", restart_command),
         ]
@@ -408,11 +442,27 @@ class MessageOrchestrator:
             )
         )
 
+        # AskUserQuestion answer buttons
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self.questions.handle_callback),
+                pattern=r"^askq:",
+            )
+        )
+
         # Interactive tool-approval callback (Allow/Deny buttons)
         app.add_handler(
             CallbackQueryHandler(
                 self._inject_deps(self._handle_tool_approval_callback),
                 pattern=r"^tapv:",
+            )
+        )
+
+        # /mode picker buttons
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self._handle_mode_callback),
+                pattern=r"^mode:",
             )
         )
 
@@ -489,6 +539,8 @@ class MessageOrchestrator:
                 BotCommand("status", "Show session status"),
                 BotCommand("verbose", "Set output verbosity (0/1/2)"),
                 BotCommand("effort", "Set Claude reasoning effort"),
+                BotCommand("mode", "Set the permission mode"),
+                BotCommand("plan", "Plan a task, then approve it"),
                 BotCommand("repo", "List repos / switch workspace"),
                 BotCommand("restart", "Restart the bot"),
             ]
@@ -568,7 +620,7 @@ class MessageOrchestrator:
             f"Hi {safe_name}! I'm your AI coding assistant.\n"
             f"Just tell me what you need — I can read, write, and run code.\n\n"
             f"Working in: {dir_display}\n"
-            f"Commands: /new (reset) · /status · /effort"
+            f"Commands: /new (reset) · /status · /effort · /mode"
             f"{sync_line}",
             parse_mode="HTML",
         )
@@ -595,6 +647,7 @@ class MessageOrchestrator:
         session_id = context.user_data.get("claude_session_id")
         session_status = "active" if session_id else "none"
         effort = get_effort(context) or "default"
+        mode = get_permission_mode(context, self.settings)
 
         # Cost info
         cost_str = ""
@@ -609,7 +662,8 @@ class MessageOrchestrator:
                 pass
 
         await update.message.reply_text(
-            f"📂 {dir_display} · Session: {session_status} · Effort: {effort}{cost_str}"
+            f"📂 {dir_display} · Session: {session_status} · Effort: {effort}"
+            f" · Mode: {mode}{cost_str}"
         )
 
     def _get_verbose_level(self, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -654,18 +708,32 @@ class MessageOrchestrator:
             parse_mode="HTML",
         )
 
+    @staticmethod
+    def _working_text(
+        mode: Optional[str] = None, elapsed: Optional[float] = None
+    ) -> str:
+        """Progress header. Names the permission mode unless it is default,
+        so the user can tell what will and will not ask first."""
+        text = "Working..."
+        if elapsed is not None:
+            text += f" ({elapsed:.0f}s)"
+        if mode and mode != "default":
+            text += f" · Mode: {mode}"
+        return text
+
     def _format_verbose_progress(
         self,
         activity_log: List[Dict[str, Any]],
         verbose_level: int,
         start_time: float,
+        mode: Optional[str] = None,
     ) -> str:
         """Build the progress message text based on activity so far."""
         if not activity_log:
-            return "Working..."
+            return self._working_text(mode)
 
         elapsed = time.time() - start_time
-        lines: List[str] = [f"Working... ({elapsed:.0f}s)\n"]
+        lines: List[str] = [self._working_text(mode, elapsed) + "\n"]
 
         for entry in activity_log[-15:]:  # Show last 15 entries max
             kind = entry.get("kind", "tool")
@@ -797,6 +865,7 @@ class MessageOrchestrator:
         approved_directory: Optional[Path] = None,
         draft_streamer: Optional[DraftStreamer] = None,
         interrupt_event: Optional[asyncio.Event] = None,
+        mode: Optional[str] = None,
     ) -> Optional[Callable[[StreamUpdate], Any]]:
         """Create a stream callback for verbose progress updates.
 
@@ -885,7 +954,7 @@ class MessageOrchestrator:
                 if (now - last_edit_time[0]) >= 2.0 and tool_log:
                     last_edit_time[0] = now
                     new_text = self._format_verbose_progress(
-                        tool_log, verbose_level, start_time
+                        tool_log, verbose_level, start_time, mode
                     )
                     try:
                         await progress_msg.edit_text(
@@ -989,16 +1058,81 @@ class MessageOrchestrator:
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         """Direct Claude passthrough. Simple progress. No suggestions."""
-        user_id = update.effective_user.id
+        # A message sent while Claude is waiting on a question answers it.
+        skipped_lock = self.questions.holds_claim(update)
+        if self.questions.take_answer(update):
+            return
+        if skipped_lock:
+            # It arrived as an answer and skipped the sequential lock, but the
+            # question closed first (timeout, Stop, a button). As a new
+            # prompt it has to queue like any other message. Its claim goes
+            # first: held through the run, it would keep typed answers to that
+            # run's own questions waiting behind the lock.
+            self.questions.release_answer(update)
+            async with self.sequential_lock:
+                await self._agentic_text_run(update, context)
+            return
+        await self._agentic_text_run(update, context)
+
+    async def _agentic_text_run(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Send ``update``'s text to Claude as a new prompt."""
+
         # Include reply/quote context so Claude sees the fragment the user is
         # responding to, not just their new text.
         message_text = build_user_prompt(update.message)
 
+        assert update.effective_user is not None
         logger.info(
             "Agentic text message",
-            user_id=user_id,
+            user_id=update.effective_user.id,
             message_length=len(message_text),
         )
+        await self._run_agentic_prompt(update, context, message_text)
+
+    async def agentic_plan(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/plan <task>: plan read-only first, then build once approved."""
+        assert update.message is not None and update.effective_user is not None
+        task = " ".join(context.args or []).strip()
+        if not task:
+            await update.message.reply_text(
+                "Usage: <code>/plan &lt;task&gt;</code>\n\n"
+                "Claude explores the code without changing anything and "
+                "sends you a plan. Approve it to let Claude carry it out, "
+                "or reply with what to change.",
+                parse_mode="HTML",
+            )
+            return
+
+        logger.info(
+            "Agentic plan request",
+            user_id=update.effective_user.id,
+            task_length=len(task),
+        )
+        await self._run_agentic_prompt(
+            update, context, task, plan_first=True, audit_command="plan"
+        )
+
+    async def _run_agentic_prompt(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        message_text: str,
+        plan_first: bool = False,
+        audit_command: str = "text_message",
+    ) -> None:
+        """Run one prompt through Claude with progress, Stop and approvals.
+
+        The conversation's permission mode (``/mode``) applies; ``plan_first``
+        (``/plan``) plans this one run first whatever the mode.
+        """
+        user_id = update.effective_user.id
+        mode = get_permission_mode(context, self.settings)
+        modes = run_modes(mode, plan_first=plan_first)
+        shown_mode = "plan" if plan_first else mode
 
         # Rate limit check
         rate_limiter = context.bot_data.get("rate_limiter")
@@ -1019,7 +1153,7 @@ class MessageOrchestrator:
             [[InlineKeyboardButton("Stop", callback_data=f"stop:{user_id}")]]
         )
         progress_msg = await update.message.reply_text(
-            "Working...", reply_markup=stop_kb
+            self._working_text(shown_mode), reply_markup=stop_kb
         )
 
         # Register active request for stop callback
@@ -1074,18 +1208,42 @@ class MessageOrchestrator:
             approved_directory=self.settings.approved_directory,
             draft_streamer=draft_streamer,
             interrupt_event=interrupt_event,
+            mode=shown_mode,
         )
 
         # Independent typing heartbeat — stays alive even with no stream events
         heartbeat = self._start_typing_heartbeat(chat)
 
         approval_cb = None
+        session_grants: Set[str] = set()
         if self.settings.interactive_tool_approval:
+            storage = context.bot_data.get("storage")
+            if not session_id and not force_new:
+                # After a restart user_data is empty, and run_command would
+                # only find the session it auto-resumes later. Look it up now,
+                # so that session's grants load, and pass it on so the run
+                # resumes exactly the session the grants came from.
+                session_id = await self._resumable_session_id(
+                    claude_integration, user_id, current_dir
+                )
+            grant_session_id = None if force_new else session_id
+            session_grants = await self._load_session_grants(storage, grant_session_id)
+
+            async def _persist_grant(rule: str) -> None:
+                # A new session has no id until the run ends; its grants are
+                # written then (below).
+                if storage is not None and grant_session_id:
+                    await storage.tool_grants.add_rules(
+                        grant_session_id, user_id, [rule]
+                    )
+
             approval_cb = self._make_tool_approval_callback(
                 user_id=user_id,
                 chat_id=chat.id,
                 bot=context.bot,
                 message_thread_id=update.message.message_thread_id,
+                grants=session_grants,
+                on_grant=_persist_grant,
             )
 
         success = True
@@ -1100,6 +1258,13 @@ class MessageOrchestrator:
                 interrupt_event=interrupt_event,
                 approval_callback=approval_cb,
                 effort=get_effort(context),
+                question_callback=self._question_callback(
+                    update, context, interrupt_event
+                ),
+                plan_callback=self._plan_callback(update, context, interrupt_event),
+                permission_mode=modes.permission_mode,
+                accept_edits=modes.accept_edits,
+                plan_approved_mode=modes.plan_approved_mode,
             )
 
             # New session created successfully — clear the one-shot flag
@@ -1107,6 +1272,12 @@ class MessageOrchestrator:
                 context.user_data["force_new_session"] = False
 
             context.user_data["claude_session_id"] = claude_response.session_id
+            await self._save_session_grants(
+                context.bot_data.get("storage"),
+                claude_response.session_id,
+                user_id,
+                session_grants,
+            )
 
             # Track directory changes
             _update_working_directory_from_claude_response(
@@ -1235,7 +1406,7 @@ class MessageOrchestrator:
         if audit_logger:
             await audit_logger.log_command(
                 user_id=user_id,
-                command="text_message",
+                command=audit_command,
                 args=[message_text[:100]],
                 success=success,
             )
@@ -1346,6 +1517,9 @@ class MessageOrchestrator:
                 on_stream=on_stream,
                 force_new=force_new,
                 effort=get_effort(context),
+                question_callback=self._question_callback(update, context),
+                plan_callback=self._plan_callback(update, context),
+                **self._run_mode_kwargs(context),
             )
 
             if force_new:
@@ -1549,6 +1723,9 @@ class MessageOrchestrator:
                 force_new=force_new,
                 images=images,
                 effort=get_effort(context),
+                question_callback=self._question_callback(update, context),
+                plan_callback=self._plan_callback(update, context),
+                **self._run_mode_kwargs(context),
             )
         finally:
             heartbeat.cancel()
@@ -1776,21 +1953,187 @@ class MessageOrchestrator:
         except Exception:
             pass
 
+    def _run_mode_kwargs(self, context: ContextTypes.DEFAULT_TYPE) -> Dict[str, Any]:
+        """run_command arguments for the conversation's permission mode."""
+        modes = run_modes(get_permission_mode(context, self.settings))
+        return {
+            "permission_mode": modes.permission_mode,
+            "accept_edits": modes.accept_edits,
+            "plan_approved_mode": modes.plan_approved_mode,
+        }
+
+    def _mode_menu(self, current: ConversationMode) -> Tuple[str, InlineKeyboardMarkup]:
+        """Text and picker keyboard for /mode."""
+        offered = available_modes(self.settings)
+        lines = [f"🔐 <b>Permission mode</b>: <code>{current}</code>", ""]
+        for m in offered:
+            marker = "•" if m == current else "◦"
+            lines.append(f"{marker} <code>{m}</code> — {MODE_DESCRIPTIONS[m]}")
+        if not self.settings.disable_tool_validation:
+            lines.append("")
+            lines.append(
+                "<i>auto and bypass need DISABLE_TOOL_VALIDATION=true: they "
+                "skip the bot's directory checks.</i>"
+            )
+        if not self.settings.interactive_tool_approval:
+            lines.append("")
+            lines.append(
+                "<i>Approval prompts are off (INTERACTIVE_TOOL_APPROVAL), so "
+                "acceptEdits behaves like default.</i>"
+            )
+        buttons = [
+            InlineKeyboardButton(
+                f"✅ {m}" if m == current else m, callback_data=f"mode:{m}"
+            )
+            for m in offered
+        ]
+        rows = [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    async def agentic_mode_command(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/mode [name]: show or set the conversation's permission mode."""
+        assert update.message is not None and update.effective_user is not None
+        args = list(context.args or [])
+        current = get_permission_mode(context, self.settings)
+
+        if not args:
+            text, keyboard = self._mode_menu(current)
+            await update.message.reply_text(
+                text, parse_mode="HTML", reply_markup=keyboard
+            )
+            return
+
+        requested = parse_mode(args[0]) if len(args) == 1 else None
+        if requested is None or requested not in available_modes(self.settings):
+            offered = "|".join(available_modes(self.settings))
+            await update.message.reply_text(
+                f"❌ Unknown or unavailable mode.\n\nUsage: <code>/mode {offered}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        set_permission_mode(context, requested)
+        await update.message.reply_text(
+            f"✅ Permission mode set to <code>{requested}</code> for this "
+            f"conversation: {escape_html(MODE_DESCRIPTIONS[requested])}.",
+            parse_mode="HTML",
+        )
+        await self._audit_mode_change(update, context, requested)
+
+    async def _handle_mode_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """mode:<name> buttons from the /mode picker."""
+        query = update.callback_query
+        assert query is not None and query.data is not None
+        requested = parse_mode(query.data.split(":", 1)[1])
+        if requested is None or requested not in available_modes(self.settings):
+            await query.answer("That mode is not available.", show_alert=True)
+            return
+
+        set_permission_mode(context, requested)
+        await query.answer(f"Mode: {requested}")
+        text, keyboard = self._mode_menu(requested)
+        try:
+            await query.edit_message_text(
+                text, parse_mode="HTML", reply_markup=keyboard
+            )
+        except Exception:
+            pass
+        await self._audit_mode_change(update, context, requested)
+
+    @staticmethod
+    async def _audit_mode_change(
+        update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str
+    ) -> None:
+        audit_logger = context.bot_data.get("audit_logger")
+        if audit_logger and update.effective_user is not None:
+            await audit_logger.log_command(
+                user_id=update.effective_user.id,
+                command="mode",
+                args=[mode],
+                success=True,
+            )
+
+    def _question_callback(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        interrupt_event: Optional[asyncio.Event] = None,
+    ) -> QuestionCallback:
+        """Route this run's AskUserQuestion calls to the user who sent it."""
+        user, chat, message = (
+            update.effective_user,
+            update.effective_chat,
+            update.effective_message,
+        )
+        assert user is not None and chat is not None and message is not None
+        return functools.partial(
+            self.questions.ask,
+            bot=context.bot,
+            user_id=user.id,
+            chat_id=chat.id,
+            message_thread_id=message.message_thread_id,
+            interrupt_event=interrupt_event,
+        )
+
+    def _plan_callback(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        interrupt_event: Optional[asyncio.Event] = None,
+    ) -> PlanCallback:
+        """Route this run's plan approvals to the user who sent it."""
+        user, chat, message = (
+            update.effective_user,
+            update.effective_chat,
+            update.effective_message,
+        )
+        assert user is not None and chat is not None and message is not None
+        return functools.partial(
+            self.questions.review_plan,
+            bot=context.bot,
+            user_id=user.id,
+            chat_id=chat.id,
+            message_thread_id=message.message_thread_id,
+            interrupt_event=interrupt_event,
+        )
+
     def _make_tool_approval_callback(
         self,
         user_id: int,
         chat_id: int,
         bot: Any,
         message_thread_id: Optional[int],
+        grants: Optional[Set[str]] = None,
+        on_grant: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Callable[[str, Dict[str, Any]], Awaitable[bool]]:
         """Build an approval_callback closure for a single Claude run.
 
         Sends a Telegram Allow/Deny prompt for a tool call and blocks (with a
         timeout) until the user responds via the ``tapv:`` callback handler.
         Fails closed (denies) on timeout.
+
+        With ``grants`` (the session's "allow for this session" rules, see
+        ``utils/tool_grants.py``), a call a grant covers is allowed without a
+        prompt, and the prompt offers a third button that adds the call's rule
+        to ``grants`` and hands it to ``on_grant`` to persist. This runs after
+        ``can_use_tool``'s path and Bash boundary checks, so a grant skips the
+        prompt only.
         """
 
         async def request_approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+            if grants is not None and is_granted(grants, tool_name, tool_input):
+                logger.info(
+                    "Tool call allowed by session grant",
+                    tool_name=tool_name,
+                    user_id=user_id,
+                )
+                return True
+
+            rule = grant_rule(tool_name, tool_input) if grants is not None else None
             request_id = uuid.uuid4().hex[:12]
             summary = self._summarize_tool_input_for_approval(tool_name, tool_input)
             text = f"⚠️ Claude wants to run <b>{escape_html(tool_name)}</b>"
@@ -1807,7 +2150,19 @@ class MessageOrchestrator:
                         InlineKeyboardButton(
                             "❌ Deny", callback_data=f"tapv:deny:{request_id}"
                         ),
-                    ]
+                    ],
+                    *(
+                        [
+                            [
+                                InlineKeyboardButton(
+                                    f"🔓 Allow {describe_rule(rule)} for this session",
+                                    callback_data=f"tapv:session:{request_id}",
+                                )
+                            ]
+                        ]
+                        if rule is not None
+                        else []
+                    ),
                 ]
             )
 
@@ -1816,9 +2171,8 @@ class MessageOrchestrator:
             # finds an entry instead of hitting "Already handled." and
             # stalling the future until timeout.
             future: "asyncio.Future[bool]" = asyncio.get_running_loop().create_future()
-            self._pending_tool_approvals[request_id] = PendingToolApproval(
-                user_id=user_id, future=future
-            )
+            pending = PendingToolApproval(user_id=user_id, future=future)
+            self._pending_tool_approvals[request_id] = pending
 
             try:
                 msg = await bot.send_message(
@@ -1833,10 +2187,26 @@ class MessageOrchestrator:
                 raise
 
             try:
-                return await asyncio.wait_for(
+                approved = await asyncio.wait_for(
                     future,
                     timeout=self.settings.interactive_tool_approval_timeout_seconds,
                 )
+                if approved and pending.allow_for_session and rule is not None:
+                    assert grants is not None
+                    grants.add(rule)
+                    logger.info("Tool granted for session", rule=rule, user_id=user_id)
+                    if on_grant is not None:
+                        try:
+                            await on_grant(rule)
+                        except Exception as e:
+                            # The grant still holds for this run; only its
+                            # survival across a restart is lost.
+                            logger.warning(
+                                "Failed to persist session grant",
+                                rule=rule,
+                                error=str(e),
+                            )
+                return approved
             except asyncio.TimeoutError:
                 timeout_allow = (
                     self.settings.interactive_tool_approval_timeout_action == "allow"
@@ -1860,6 +2230,51 @@ class MessageOrchestrator:
 
         return request_approval
 
+    @staticmethod
+    async def _resumable_session_id(
+        claude_integration: Any, user_id: int, directory: Path
+    ) -> Optional[str]:
+        """The session run_command would auto-resume, or None."""
+        try:
+            existing = await claude_integration._find_resumable_session(
+                user_id, directory
+            )
+        except Exception as e:
+            logger.warning("Failed to look up resumable session", error=str(e))
+            return None
+        return existing.session_id if existing else None
+
+    @staticmethod
+    async def _load_session_grants(storage: Any, session_id: Optional[str]) -> Set[str]:
+        """Return the session's "allow for this session" rules (empty on error)."""
+        if storage is None or not session_id:
+            return set()
+        try:
+            return set(await storage.tool_grants.get_rules(session_id))
+        except Exception as e:
+            logger.warning(
+                "Failed to load session grants", session_id=session_id, error=str(e)
+            )
+            return set()
+
+    @staticmethod
+    async def _save_session_grants(
+        storage: Any, session_id: Optional[str], user_id: int, grants: Set[str]
+    ) -> None:
+        """Write a run's grants under the session id the run ended with.
+
+        Covers a new session (no id until now) and a resume that fell back to
+        a fresh session; for a resumed session the rows already exist.
+        """
+        if storage is None or not session_id or not grants:
+            return
+        try:
+            await storage.tool_grants.add_rules(session_id, user_id, sorted(grants))
+        except Exception as e:
+            logger.warning(
+                "Failed to save session grants", session_id=session_id, error=str(e)
+            )
+
     async def _handle_tool_approval_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -1880,12 +2295,18 @@ class MessageOrchestrator:
             await query.answer("Already handled.", show_alert=False)
             return
 
-        approved = action == "allow"
+        approved = action in ("allow", "session")
+        pending.allow_for_session = action == "session"
         pending.future.set_result(approved)
-        await query.answer("Allowed" if approved else "Denied", show_alert=False)
+        if pending.allow_for_session:
+            answer, status = "Allowed for this session", "✅ Allowed for this session"
+        elif approved:
+            answer, status = "Allowed", "✅ Allowed"
+        else:
+            answer, status = "Denied", "❌ Denied"
+        await query.answer(answer, show_alert=False)
 
         try:
-            status = "✅ Allowed" if approved else "❌ Denied"
             await query.edit_message_text(status, reply_markup=None)
         except Exception:
             pass

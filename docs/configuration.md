@@ -75,6 +75,76 @@ INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS=60
 INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION=deny
 ```
 
+Each prompt also offers **Allow … for this session**, which allows the call and
+every later one like it until the Claude session ends (`/new` starts a new
+one): a tool by name (`Write`), or a shell command by its first word (`git …`).
+Commands with shell operators or a wrapper such as `sudo` are always prompted
+for. The grant only skips the prompt; the `APPROVED_DIRECTORY` and Bash
+boundary checks still apply to every call. Grants are stored with the session
+and survive a restart.
+
+#### Answering Claude's Questions
+
+When Claude calls `AskUserQuestion` during an agentic-mode run, each question
+is posted to the chat with one button per option ("Done" finishes a
+multi-select question). Sending a plain message while a question is open
+answers it in your own words, which is what the "Other…" button asks for.
+"Let Claude decide", the Stop button or the timeout leave the questions
+unanswered and Claude proceeds on its own judgment. Webhook and scheduled
+runs have nobody to ask, so Claude is told to proceed without asking.
+Time spent waiting for an answer, or for an Allow/Deny click, does not count
+toward `CLAUDE_TIMEOUT_SECONDS`.
+
+```bash
+# Seconds to wait for an answer to one question (default: 300)
+ASK_USER_QUESTION_TIMEOUT_SECONDS=300
+```
+
+#### Plan Mode
+
+`/plan <task>` runs Claude in plan mode: it explores read-only and submits a
+plan, which the bot posts in full with **Approve** and **Cancel** buttons.
+Approve lets Claude carry the plan out in the same run, with every usual
+check still applying (`APPROVED_DIRECTORY`, Bash boundary, interactive
+approval). Sending a message while the prompt is open sends the plan back
+with your feedback, and Claude revises it. Cancel, Stop or the timeout end
+the run with nothing changed. Claude can also switch to plan mode by itself
+during an ordinary message; its plan is reviewed the same way. Until a plan
+is approved the bot refuses file edits (`Write`, `Edit`, `MultiEdit`,
+`NotebookEdit`), whatever the model attempts.
+
+```bash
+# Seconds to wait for a verdict on a plan before cancelling it (default: 900)
+PLAN_APPROVAL_TIMEOUT_SECONDS=900
+```
+
+#### Permission Modes
+
+`/mode` sets how much Claude may do without asking, per conversation (and per
+project topic). The progress message names the mode unless it is `default`.
+
+| Mode | What asks first |
+|------|-----------------|
+| `default` | Tools in `INTERACTIVE_TOOL_APPROVAL_TOOLS`, when approval is on |
+| `acceptEdits` | Same, except file edits (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`) |
+| `plan` | Every message: Claude plans read-only and you approve the plan first |
+| `auto` | Nothing the CLI's classifier accepts. Needs `DISABLE_TOOL_VALIDATION=true` |
+| `bypass` | Nothing. Needs `DISABLE_TOOL_VALIDATION=true` |
+
+`acceptEdits` only skips the approval prompt: edits are still checked against
+`APPROVED_DIRECTORY`. Without `INTERACTIVE_TOOL_APPROVAL=true` there is no
+prompt to skip, so it behaves like `default`. `auto` and `bypass` hand every
+decision to the Claude CLI, which then never asks the bot, so the directory
+and Bash checks do not run; they are offered only where those checks are
+already off. `/plan <task>` in any mode plans first and then returns to the
+conversation's mode once approved.
+
+```bash
+# Mode a conversation starts in until /mode changes it (default: default).
+# auto and bypass require DISABLE_TOOL_VALIDATION=true.
+DEFAULT_PERMISSION_MODE=default
+```
+
 #### Claude Configuration
 
 ```bash
@@ -94,7 +164,7 @@ CLAUDE_MAX_COST_PER_USER=10.0
 CLAUDE_MAX_COST_PER_REQUEST=5.0
 
 # Allowed Claude tools (comma-separated list; see docs/tools.md for descriptions)
-CLAUDE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep,LS,Task,TaskOutput,MultiEdit,NotebookRead,NotebookEdit,WebFetch,TodoRead,TodoWrite,WebSearch
+CLAUDE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep,LS,Task,TaskOutput,TaskStop,BashOutput,KillShell,MultiEdit,NotebookRead,NotebookEdit,WebFetch,TodoRead,TodoWrite,WebSearch,Skill,AskUserQuestion
 ```
 
 #### Rate Limiting

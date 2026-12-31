@@ -74,6 +74,9 @@ _BASH_SPLIT_TOKENS = {"&&", "||", ";", "|"}
 # Tools the CLI runs without asking when they stay inside the working
 # directory (checked live by tests/live/test_cli_contract.py).
 READ_ONLY_TOOLS = frozenset({"Read", "Glob", "Grep", "LS", "NotebookRead"})
+# Tools the CLI runs without any permission check: EnterPlanMode never
+# produces a can_use_tool request (seen against the real CLI).
+NO_PERMISSION_TOOLS = frozenset({"EnterPlanMode"})
 
 _EOF = object()
 
@@ -196,8 +199,16 @@ class Decision:
     # denied_by_hook: a PreToolUse hook returned permissionDecision "deny".
     # allowed / denied: the SDK's can_use_tool answered.
     # no_prompt: nothing allowed it and there was no permission prompt tool.
+    # no_permission_needed: a tool the CLI runs without asking (EnterPlanMode).
     outcome: str
     message: Optional[str] = None
+    # The input the SDK's can_use_tool substituted (``updatedInput``), which
+    # the CLI runs the tool with -- e.g. AskUserQuestion's answers.
+    updated_input: Optional[Dict[str, Any]] = None
+    # ``updatedPermissions`` on an allow (e.g. a setMode after plan approval)
+    # and ``interrupt`` on a deny, as the SDK sent them.
+    updated_permissions: Optional[List[Dict[str, Any]]] = None
+    interrupt: bool = False
 
     @property
     def asked_sdk(self) -> bool:
@@ -214,6 +225,7 @@ class Decision:
             "read_in_cwd",
             "sandbox_auto",
             "allowed",
+            "no_permission_needed",
         )
 
 
@@ -229,6 +241,11 @@ class FakeCLIState:
     connected: bool = False
     closed: bool = False
     input_ended: bool = False
+    # The CLI's current permission mode, as PreToolUse hooks see it: the
+    # --permission-mode flag, "plan" after EnterPlanMode, and the mode an
+    # approved ExitPlanMode switches to ("default" unless a setMode says
+    # otherwise; checked live by tests/live/test_live_bot.py).
+    permission_mode: str = "default"
 
     # -- argv helpers ------------------------------------------------------
 
@@ -301,6 +318,7 @@ class FakeCLITransport(SubprocessCLITransport):
         if self._connect_error is not None:
             raise CLIConnectionError(self._connect_error)
         self.state.argv = self._build_command()
+        self.state.permission_mode = self.state.flag("--permission-mode") or "default"
         self.state.connected = True
         self._ready = True
 
@@ -466,6 +484,7 @@ class FakeCLITransport(SubprocessCLITransport):
                 block["name"], block.get("input", {}), block["id"]
             )
             self.state.decisions.append(decision)
+            self._track_mode(decision)
             if decision.permitted:
                 tool_result: Dict[str, Any] = {
                     "type": "tool_result",
@@ -487,6 +506,19 @@ class FakeCLITransport(SubprocessCLITransport):
                     }
                 )
             )
+
+    def _track_mode(self, decision: Decision) -> None:
+        """Follow the permission mode changes the real CLI makes."""
+        if not decision.permitted:
+            return
+        for update in decision.updated_permissions or []:
+            if update.get("type") == "setMode" and update.get("mode"):
+                self.state.permission_mode = update["mode"]
+                return
+        if decision.tool_name == "EnterPlanMode":
+            self.state.permission_mode = "plan"
+        elif decision.tool_name == "ExitPlanMode":
+            self.state.permission_mode = "default"
 
     async def _resolve_permission(
         self, tool_name: str, tool_input: Dict[str, Any], tool_use_id: str
@@ -514,6 +546,7 @@ class FakeCLITransport(SubprocessCLITransport):
                             "session_id": self._session_id(),
                             "transcript_path": "/fake/transcript.jsonl",
                             "cwd": self.state.flag("--cwd") or "/fake",
+                            "permission_mode": self.state.permission_mode,
                             "tool_name": tool_name,
                             "tool_input": tool_input,
                             "tool_use_id": tool_use_id,
@@ -532,6 +565,8 @@ class FakeCLITransport(SubprocessCLITransport):
                 if verdict == "allow":
                     return decision("pre_approved")
 
+        if tool_name in NO_PERMISSION_TOOLS:
+            return decision("no_permission_needed")
         if any(
             rule_matches(r, tool_name, tool_input) for r in self.state.disallowed_rules
         ):
@@ -569,8 +604,13 @@ class FakeCLITransport(SubprocessCLITransport):
             )
         answer = payload.get("response", {})
         if answer.get("behavior") == "allow":
-            return decision("allowed")
-        return decision("denied", answer.get("message"))
+            allowed = decision("allowed")
+            allowed.updated_input = answer.get("updatedInput")
+            allowed.updated_permissions = answer.get("updatedPermissions")
+            return allowed
+        denied = decision("denied", answer.get("message"))
+        denied.interrupt = bool(answer.get("interrupt"))
+        return denied
 
     def _inside_cwd(self, tool_input: Dict[str, Any]) -> bool:
         path = next(

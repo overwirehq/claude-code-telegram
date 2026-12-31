@@ -20,6 +20,7 @@ from src.storage.repositories import (
     MessageRepository,
     ProjectThreadRepository,
     SessionRepository,
+    SessionToolGrantRepository,
     ToolUsageRepository,
     UserRepository,
 )
@@ -535,3 +536,49 @@ class TestAnalyticsRepository:
         assert stats["overall"]["total_sessions"] >= 1
         assert stats["overall"]["total_messages"] >= 3
         assert stats["overall"]["total_cost"] >= 0.3
+
+
+class TestSessionToolGrantRepository:
+    """Grants from "Allow for this session" (roadmap 1.4)."""
+
+    async def test_add_and_get_rules(self, db_manager):
+        repo = SessionToolGrantRepository(db_manager)
+        assert await repo.get_rules("s1") == []
+
+        await repo.add_rules("s1", 100, ["Write", "Bash(git:*)"])
+        await repo.add_rules("s1", 100, ["Write"])  # duplicate is ignored
+        await repo.add_rules("s2", 100, ["Edit"])
+        await repo.add_rules("s1", 100, [])
+
+        assert sorted(await repo.get_rules("s1")) == ["Bash(git:*)", "Write"]
+        assert await repo.get_rules("s2") == ["Edit"]
+
+    async def test_cleanup_removes_grants_of_inactive_sessions(
+        self, db_manager, user_repo, session_repo
+    ):
+        repo = SessionToolGrantRepository(db_manager)
+        await user_repo.create_user(UserModel(user_id=100, telegram_username="u"))
+        for sid, last_used in (
+            ("old", datetime.now(UTC) - timedelta(days=60)),
+            ("fresh", datetime.now(UTC)),
+        ):
+            await session_repo.create_session(
+                SessionModel(
+                    session_id=sid,
+                    user_id=100,
+                    project_path="/p",
+                    created_at=last_used,
+                    last_used=last_used,
+                )
+            )
+            await repo.add_rules(sid, 100, ["Write"])
+        # Grants of a session with no sessions row are left alone
+        await repo.add_rules("unknown", 100, ["Write"])
+
+        await session_repo.cleanup_old_sessions(days=30)
+        removed = await repo.cleanup_inactive_grants()
+
+        assert removed == 1
+        assert await repo.get_rules("old") == []
+        assert await repo.get_rules("fresh") == ["Write"]
+        assert await repo.get_rules("unknown") == ["Write"]

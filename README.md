@@ -98,7 +98,7 @@ The bot supports two interaction modes:
 
 The default conversational mode. Just talk to Claude naturally -- no special commands required.
 
-**Commands:** `/start`, `/new`, `/status`, `/verbose`, `/effort`, `/repo`
+**Commands:** `/start`, `/new`, `/status`, `/verbose`, `/effort`, `/mode`, `/plan`, `/repo`
 If `ENABLE_PROJECT_THREADS=true`: `/sync_threads`
 
 ```
@@ -132,6 +132,17 @@ Use `/verbose 0|1|2` to control how much background activity is shown:
 Use `/effort low|medium|high|xhigh|max` to set Claude's reasoning effort for
 the current conversation. `/effort` shows the current value, and
 `/effort default` returns to the SDK default.
+
+Use `/plan <task>` to see Claude's plan before anything changes. Claude
+explores the code read-only and sends a plan; tap **Approve** to let it carry
+the plan out in the same run, send a message to have it revised, or tap
+**Cancel**. When Claude asks a clarifying question, answer with the buttons or
+by sending a message.
+
+Use `/mode` to pick how much Claude may do without asking in this
+conversation: `default`, `acceptEdits` (file edits run without an approval
+prompt, Bash still asks) or `plan` (every message gets a plan first). `auto`
+and `bypass` appear only when `DISABLE_TOOL_VALIDATION=true`.
 
 #### GitHub Workflow
 
