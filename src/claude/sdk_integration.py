@@ -287,6 +287,12 @@ FILE_TOOLS = frozenset(
 # Tools whose command the can_use_tool callback checks for directory escapes.
 BASH_TOOLS = frozenset({"Bash", "bash", "shell"})
 
+# File-changing tools. Under the bot's acceptEdits mode (``accept_edits``)
+# these skip the interactive approval prompt; their path check still runs.
+EDIT_TOOLS = frozenset(
+    {"Write", "Edit", "MultiEdit", "NotebookEdit", "create_file", "edit_file"}
+)
+
 # Every tool the callback actually guards. These must be kept out of the
 # ``allowed_tools`` list handed to the SDK: the CLI's permission engine resolves
 # allow rules before consulting the permission prompt tool, so a tool named in
@@ -433,10 +439,11 @@ EXIT_PLAN_MODE_TOOL = "ExitPlanMode"
 # Tools whose outcome the user decides inside can_use_tool.
 INTERACTIVE_TOOLS = frozenset({ASK_USER_QUESTION_TOOL, EXIT_PLAN_MODE_TOOL})
 
-# Mode a run switches to once its plan is approved. Not acceptEdits: that
-# would let the CLI auto-approve edits without consulting can_use_tool, and
-# with it the APPROVED_DIRECTORY check and any interactive approval prompt.
-# In "default" mode every guarded tool still goes through the callback.
+# Mode a run switches to once its plan is approved, unless the conversation
+# asks for another (``plan_approved_mode``). Not acceptEdits: that would let
+# the CLI auto-approve edits without consulting can_use_tool, and with it the
+# APPROVED_DIRECTORY check and any interactive approval prompt. In "default"
+# mode every guarded tool still goes through the callback.
 PLAN_APPROVED_MODE: PermissionMode = "default"
 
 # Tools that change files. Plan mode is read-only until the plan is approved,
@@ -444,13 +451,22 @@ PLAN_APPROVED_MODE: PermissionMode = "default"
 # would allow any path inside the approved directory -- so a Write before
 # ExitPlanMode would land. _make_plan_mode_hook denies them while the CLI
 # reports permission_mode "plan".
-PLAN_BLOCKED_TOOLS = frozenset(
-    {"Write", "Edit", "MultiEdit", "NotebookEdit", "create_file", "edit_file"}
-)
+PLAN_BLOCKED_TOOLS = EDIT_TOOLS
 
 PLAN_MODE_EDIT_MSG = (
     "Plan mode is read-only: do not change files until the plan is approved. "
     "Write the plan to the plan file and call ExitPlanMode to submit it."
+)
+
+# CLI permission modes under which the CLI approves tool calls itself,
+# without a can_use_tool request: acceptEdits for file edits, auto for
+# whatever its classifier accepts (Write and Bash alike, confirmed against the
+# real CLI in tests/live/test_live_bot.py), bypassPermissions for everything.
+# Each would make the boundary checks inert, so execute_command never sends
+# one while those checks are active (roadmap 1.3). The bot's own acceptEdits
+# is ``accept_edits``, which keeps the CLI in "default".
+UNCHECKED_PERMISSION_MODES: FrozenSet[str] = frozenset(
+    {"acceptEdits", "auto", "bypassPermissions"}
 )
 
 # Cap on a plan read back from the CLI's plan file.
@@ -513,11 +529,13 @@ async def _review_plan(
     tool_input: Dict[str, Any],
     plan_callback: Optional[PlanCallback],
     clock: Optional["UserWaitClock"],
+    approved_mode: PermissionMode = PLAN_APPROVED_MODE,
 ) -> Any:
     """Resolve an ExitPlanMode call through ``plan_callback``.
 
-    Approve allows the call and switches the session to
-    ``PLAN_APPROVED_MODE``, so Claude carries the plan out in the same run.
+    Approve allows the call and switches the session to ``approved_mode``
+    (``PLAN_APPROVED_MODE`` unless the conversation has its own), so Claude
+    carries the plan out in the same run.
     Revise denies it with the user's feedback, which the CLI tells Claude to
     act on before calling ExitPlanMode again. Cancel, no answer, or a failed
     prompt deny it and interrupt the run: an unreviewed plan is never built.
@@ -541,11 +559,11 @@ async def _review_plan(
         decision = None
 
     if decision is not None and decision.action == "approve":
-        logger.info("Plan approved", next_mode=PLAN_APPROVED_MODE)
+        logger.info("Plan approved", next_mode=approved_mode)
         return PermissionResultAllow(
             updated_permissions=[
                 PermissionUpdate(
-                    type="setMode", mode=PLAN_APPROVED_MODE, destination="session"
+                    type="setMode", mode=approved_mode, destination="session"
                 )
             ]
         )
@@ -729,6 +747,9 @@ def _make_can_use_tool_callback(
     question_callback: Optional[QuestionCallback] = None,
     wait_clock: Optional[UserWaitClock] = None,
     plan_callback: Optional[PlanCallback] = None,
+    accept_edits: bool = False,
+    plan_approved_mode: PermissionMode = PLAN_APPROVED_MODE,
+    starts_in_plan_mode: bool = False,
 ) -> Any:
     """Create a can_use_tool callback for SDK-level tool permission validation.
 
@@ -744,8 +765,19 @@ def _make_can_use_tool_callback(
     user is recorded on ``wait_clock`` so it does not count toward the run
     timeout. Without a ``security_validator`` the boundary checks are
     skipped. ``ExitPlanMode`` calls are reviewed through ``plan_callback``
-    (see ``_review_plan``).
+    (see ``_review_plan``); an approved plan switches the session to
+    ``plan_approved_mode``.
+
+    ``accept_edits`` is the bot's acceptEdits mode: ``EDIT_TOOLS`` skip the
+    interactive approval prompt, after the same path check as always. It is
+    done here rather than with the CLI's acceptEdits mode, which approves
+    edits without asking this callback at all. A run that
+    ``starts_in_plan_mode`` (``/plan`` in an acceptEdits conversation) only
+    gets it once its plan is approved; until then the plan-mode hook refuses
+    edits anyway, and this keeps the prompt from being skipped should one
+    get through.
     """
+    plan_pending = starts_in_plan_mode
 
     async def can_use_tool(
         tool_name: str,
@@ -757,7 +789,13 @@ def _make_can_use_tool_callback(
         if tool_name == ASK_USER_QUESTION_TOOL:
             return await _answer_questions(tool_input, question_callback, wait_clock)
         if tool_name == EXIT_PLAN_MODE_TOOL:
-            return await _review_plan(tool_input, plan_callback, wait_clock)
+            nonlocal plan_pending
+            verdict = await _review_plan(
+                tool_input, plan_callback, wait_clock, plan_approved_mode
+            )
+            if isinstance(verdict, PermissionResultAllow):
+                plan_pending = False
+            return verdict
 
         # File path validation
         if security_validator is not None and tool_name in FILE_TOOLS:
@@ -801,7 +839,11 @@ def _make_can_use_tool_callback(
                     )
 
         # Interactive human-in-the-loop approval for configured tools
-        if approval_callback is not None and tool_name in approval_tool_names:
+        if (
+            approval_callback is not None
+            and tool_name in approval_tool_names
+            and not (accept_edits and not plan_pending and tool_name in EDIT_TOOLS)
+        ):
             async with wait_clock.waiting() if wait_clock else contextlib.nullcontext():
                 approved = await approval_callback(tool_name, tool_input)
             if not approved:
@@ -862,13 +904,20 @@ class ClaudeSDKManager:
         question_callback: Optional[QuestionCallback] = None,
         plan_callback: Optional[PlanCallback] = None,
         permission_mode: Optional[PermissionMode] = None,
+        accept_edits: bool = False,
+        plan_approved_mode: Optional[PermissionMode] = None,
     ) -> ClaudeResponse:
         """Execute Claude Code command via SDK.
 
         ``question_callback`` answers Claude's ``AskUserQuestion`` calls; runs
         without one (webhooks, scheduled jobs) tell Claude nobody can answer.
         ``plan_callback`` reviews the plan a ``permission_mode="plan"`` run
-        (or one where Claude entered plan mode itself) submits.
+        (or one where Claude entered plan mode itself) submits; approval
+        switches to ``plan_approved_mode`` (default ``PLAN_APPROVED_MODE``).
+        ``accept_edits`` skips the approval prompt for file edits (see
+        ``_make_can_use_tool_callback``). A ``permission_mode`` or
+        ``plan_approved_mode`` in ``UNCHECKED_PERMISSION_MODES`` is replaced
+        with "default" while the boundary checks are active.
         """
         start_time = asyncio.get_event_loop().time()
 
@@ -931,6 +980,27 @@ class ClaudeSDKManager:
                 self.security_validator is not None
                 and not self.config.disable_tool_validation
             )
+
+            # A CLI mode that approves tool calls itself would bypass
+            # can_use_tool and the checks with it, so it is refused here,
+            # whatever the caller asked for (roadmap 1.3).
+            if boundary_checks_active:
+                if permission_mode in UNCHECKED_PERMISSION_MODES:
+                    logger.warning(
+                        "Permission mode refused while tool validation is on",
+                        requested=permission_mode,
+                    )
+                    permission_mode = None
+                if plan_approved_mode in UNCHECKED_PERMISSION_MODES:
+                    logger.warning(
+                        "Post-plan permission mode refused while tool "
+                        "validation is on",
+                        requested=plan_approved_mode,
+                    )
+                    plan_approved_mode = None
+            approved_mode: PermissionMode = PLAN_APPROVED_MODE
+            if plan_approved_mode is not None and plan_approved_mode != "plan":
+                approved_mode = plan_approved_mode
 
             # Interactive approval has the same requirement for its own gated
             # tools: a tool left in allowed_tools is pre-approved by the CLI
@@ -1063,6 +1133,9 @@ class ClaudeSDKManager:
                     question_callback=question_callback,
                     wait_clock=wait_clock,
                     plan_callback=plan_callback,
+                    accept_edits=accept_edits,
+                    plan_approved_mode=approved_mode,
+                    starts_in_plan_mode=permission_mode == "plan",
                 )
 
             # Resume previous session if we have a session_id

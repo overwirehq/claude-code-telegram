@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
+from claude_agent_sdk import ToolPermissionContext
 
 from src.claude.exceptions import ClaudeMCPError, ClaudeTimeoutError
 from src.claude.sdk_integration import (
@@ -30,6 +31,7 @@ from src.claude.sdk_integration import (
     TASK_STOPPED_MSG,
     PlanDecision,
     StreamUpdate,
+    _make_can_use_tool_callback,
 )
 from tests.boundary.conftest import make_manager
 from tests.harness.fake_cli import (
@@ -920,6 +922,184 @@ async def test_a_plan_without_text_goes_back_to_claude(
     decision = fake_cli.last.decision_for("ExitPlanMode")
     assert decision.denied and not decision.interrupt
     assert decision.message == PLAN_MISSING_MSG
+
+
+# --------------------------------------------------------------------------
+# Permission modes (roadmap 1.3)
+# --------------------------------------------------------------------------
+
+
+async def test_accept_edits_skips_the_prompt_for_edits_only(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """The bot's acceptEdits keeps the CLI in default mode and every call on
+    can_use_tool: edits skip the approval prompt but not the path check,
+    and Bash still asks."""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    fake_cli.script(
+        scripted(
+            tool_use("Write", {"file_path": "a.py", "content": ""}, tool_id="t1"),
+            tool_use("Edit", {"file_path": "a.py", "old_string": "x"}, tool_id="t2"),
+            tool_use("Write", {"file_path": "/etc/hosts", "content": ""}, tool_id="t3"),
+            tool_use("Bash", {"command": "ls"}, tool_id="t4"),
+            result(),
+        )
+    )
+
+    await _approval_manager(project_dir).execute_command(
+        "go", project_dir, approval_callback=approval, accept_edits=True
+    )
+
+    assert fake_cli.last.flag("--permission-mode") is None
+    assert asked == ["Bash"]
+    decisions = fake_cli.last.decisions
+    assert all(d.asked_sdk for d in decisions)
+    assert [d.permitted for d in decisions] == [True, True, False, True]
+
+
+async def test_accept_edits_takes_effect_only_after_the_plan_is_approved(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """/plan in an acceptEdits conversation: an edit before approval is
+    refused outright, and the approval prompt is skipped only after it."""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    fake_cli.script(
+        scripted(
+            tool_use("Write", {"file_path": "a.py", "content": ""}, tool_id="t1"),
+            tool_use("ExitPlanMode", {"plan": _PLAN}, tool_id="t2"),
+            tool_use("Write", {"file_path": "b.py", "content": ""}, tool_id="t3"),
+            result(),
+        )
+    )
+
+    await _approval_manager(project_dir).execute_command(
+        "go",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve")),
+        approval_callback=approval,
+        accept_edits=True,
+    )
+
+    early, late = [d for d in fake_cli.last.decisions if d.tool_name == "Write"]
+    assert early.outcome == "denied_by_hook"
+    assert late.asked_sdk and late.permitted
+    assert asked == []
+
+
+async def test_accept_edits_waits_for_plan_approval_in_the_callback(
+    project_dir: Path,
+) -> None:
+    """Behind the hook, can_use_tool itself does not skip the prompt for an
+    edit while a /plan run's plan is still pending."""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    can_use_tool = _make_can_use_tool_callback(
+        security_validator=None,
+        working_directory=project_dir,
+        approved_directory=project_dir,
+        approval_callback=approval,
+        approval_tool_names=frozenset({"Write"}),
+        plan_callback=_verdict(PlanDecision("approve")),
+        accept_edits=True,
+        starts_in_plan_mode=True,
+    )
+    write = {"file_path": "a.py", "content": ""}
+    context = ToolPermissionContext()
+
+    await can_use_tool("Write", write, context)
+    assert asked == ["Write"]
+    await can_use_tool("ExitPlanMode", {"plan": _PLAN}, context)
+    await can_use_tool("Write", write, context)
+    assert asked == ["Write"]
+
+
+@pytest.mark.parametrize("mode", ["acceptEdits", "auto", "bypassPermissions"])
+async def test_unchecked_cli_modes_are_refused_while_validation_is_on(
+    fake_cli: FakeCLI, project_dir: Path, mode: str
+) -> None:
+    """These CLI modes approve tool calls without asking can_use_tool, so
+    passing one would switch the boundary checks off. Whatever the caller
+    asks for, the CLI stays in its default mode and guarded calls are still
+    checked."""
+    fake_cli.script(
+        scripted(
+            tool_use("Write", {"file_path": "/etc/hosts", "content": ""}), result()
+        )
+    )
+
+    await make_manager(project_dir).execute_command(
+        "go", project_dir, permission_mode=mode  # type: ignore[arg-type]
+    )
+
+    assert fake_cli.last.flag("--permission-mode") is None
+    decision = fake_cli.last.decision_for("Write")
+    assert decision.asked_sdk and not decision.permitted
+
+
+@pytest.mark.parametrize("mode", ["auto", "bypassPermissions"])
+async def test_unchecked_cli_modes_pass_when_validation_is_off(
+    fake_cli: FakeCLI, project_dir: Path, mode: str
+) -> None:
+    fake_cli.script(scripted(text("ok"), result()))
+
+    await make_manager(project_dir, disable_tool_validation=True).execute_command(
+        "go", project_dir, permission_mode=mode  # type: ignore[arg-type]
+    )
+
+    assert fake_cli.last.flag("--permission-mode") == mode
+
+
+async def test_approved_plan_returns_to_the_conversation_mode(
+    fake_cli: FakeCLI, project_dir: Path
+) -> None:
+    """/plan in a bypass conversation lands back in bypass after approval."""
+    fake_cli.script(_exit_plan())
+
+    await make_manager(project_dir, disable_tool_validation=True).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve")),
+        plan_approved_mode="bypassPermissions",
+    )
+
+    assert fake_cli.last.decision_for("ExitPlanMode").updated_permissions == [
+        {"type": "setMode", "mode": "bypassPermissions", "destination": "session"}
+    ]
+
+
+@pytest.mark.parametrize("after", ["acceptEdits", "auto", "bypassPermissions", "plan"])
+async def test_post_plan_mode_falls_back_to_default_while_validation_is_on(
+    fake_cli: FakeCLI, project_dir: Path, after: str
+) -> None:
+    fake_cli.script(_exit_plan())
+
+    await make_manager(project_dir).execute_command(
+        "add users",
+        project_dir,
+        permission_mode="plan",
+        plan_callback=_verdict(PlanDecision("approve")),
+        plan_approved_mode=after,  # type: ignore[arg-type]
+    )
+
+    assert fake_cli.last.decision_for("ExitPlanMode").updated_permissions == [
+        {"type": "setMode", "mode": "default", "destination": "session"}
+    ]
 
 
 # --------------------------------------------------------------------------

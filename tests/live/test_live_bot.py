@@ -290,3 +290,65 @@ async def test_edits_after_plan_approval_still_reach_can_use_tool(
 
     assert target.exists()
     assert "Write" in asked, "the post-approval Write skipped can_use_tool"
+
+
+async def test_auto_mode_skips_can_use_tool(project_dir: Path, marker: str) -> None:
+    """Why /mode offers auto only with DISABLE_TOOL_VALIDATION=true: in auto
+    mode the CLI's classifier approves a gated Bash call without a
+    can_use_tool request, so the bot's boundary check and approval prompt
+    never run. (execute_command refuses auto while validation is on, so this
+    runs with it off.) If this starts failing, the CLI consults can_use_tool
+    in auto mode and the gate could be relaxed."""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    await manager(
+        project_dir,
+        claude_max_turns=6,
+        disable_tool_validation=True,
+        interactive_tool_approval=True,
+        interactive_tool_approval_tools=["Bash"],
+    ).execute_command(
+        f"Run the Bash command `echo {marker} > bash_{marker}.txt`. "
+        "Do not ask questions.",
+        project_dir,
+        permission_mode="auto",
+        approval_callback=approval,
+    )
+
+    assert (project_dir / f"bash_{marker}.txt").exists()
+    assert asked == []
+
+
+async def test_accept_edits_skips_the_prompt_for_edits_only(
+    project_dir: Path, marker: str
+) -> None:
+    """The bot's acceptEdits (roadmap 1.3) against the real CLI: the Write
+    runs without an approval prompt, the Bash call still gets one. (The Bash
+    command writes: the CLI approves read-only ones such as ``ls`` itself.)"""
+    asked: List[str] = []
+
+    async def approval(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    await manager(
+        project_dir,
+        claude_max_turns=8,
+        interactive_tool_approval=True,
+        interactive_tool_approval_tools=["Write", "Edit", "Bash"],
+    ).execute_command(
+        f"First use the Write tool to create app/{marker}.txt containing "
+        f"{marker}. Then run the Bash command `touch app/bash_{marker}.txt`. "
+        "Do not ask questions.",
+        project_dir,
+        accept_edits=True,
+        approval_callback=approval,
+    )
+
+    assert (project_dir / "app" / f"{marker}.txt").exists()
+    assert "Write" not in asked
+    assert "Bash" in asked
