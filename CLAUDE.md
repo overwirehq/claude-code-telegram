@@ -103,6 +103,8 @@ The SDK consults this callback only when the Claude CLI sends a `can_use_tool` c
 
 Optional interactive approval layer: when `INTERACTIVE_TOOL_APPROVAL=true`, tool calls matching `INTERACTIVE_TOOL_APPROVAL_TOOLS` (default `Bash,Write,Edit`) additionally require the user to click Allow/Deny on a Telegram inline keyboard before executing, after the static checks above pass. If the user doesn't respond within `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS` (default 60), `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION` (default `deny`, fail closed; can be set to `allow`) decides the outcome. The SDK's `can_use_tool` hook is only consulted for tools *not* already present in `allowed_tools` (a listed tool is pre-approved by the CLI and never reaches the callback), so gated tools are automatically removed from the `allowed_tools` sent to the SDK while this is enabled.
 
+`AskUserQuestion` is answered inside `can_use_tool` too (`src/bot/question_prompts.py`, roadmap 1.1): the callback returns `PermissionResultAllow(updated_input={..., "answers": {question: label}})`, multi-select labels comma-separated, so the tool is stripped from `allowed_tools` whenever the callback is wired. Agentic runs pass a `question_callback` that posts each question as an inline keyboard; a plain message sent while a question is open is taken as a typed answer. `askq:` callbacks and those typed answers bypass the sequential lock in `StopAwareUpdateProcessor`, since the run that asked holds it. Runs without a callback (webhooks, scheduler, classic mode) deny the call with a "nobody can answer, proceed" message. Time spent inside the question or approval callbacks is excluded from `CLAUDE_TIMEOUT_SECONDS` (`UserWaitClock`).
+
 Webhook authentication: GitHub HMAC-SHA256 signature verification, generic Bearer token for other providers, atomic deduplication via `webhook_events` table.
 
 ### Configuration
@@ -114,6 +116,8 @@ Agentic platform settings: `AGENTIC_MODE` (default true), `ENABLE_API_SERVER`, `
 Security relaxation (trusted environments only): `DISABLE_SECURITY_PATTERNS` (default false), `DISABLE_TOOL_VALIDATION` (default false).
 
 Interactive tool approval: `INTERACTIVE_TOOL_APPROVAL` (default false), `INTERACTIVE_TOOL_APPROVAL_TOOLS` (default `Bash,Write,Edit`), `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS` (default 60), `INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION` (default `deny`).
+
+Claude's questions: `ASK_USER_QUESTION_TIMEOUT_SECONDS` (default 300).
 
 Multi-project topics: `ENABLE_PROJECT_THREADS` (default false), `PROJECT_THREADS_MODE` (`private`|`group`), `PROJECT_THREADS_CHAT_ID` (required for group mode), `PROJECTS_CONFIG_PATH` (path to YAML project registry), `PROJECT_THREADS_SYNC_ACTION_INTERVAL_SECONDS` (default `1.1`, set `0` to disable pacing). See `config/projects.example.yaml`.
 

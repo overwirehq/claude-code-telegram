@@ -4,7 +4,7 @@ This document describes the tools that Claude Code can use when interacting thro
 
 ## Overview
 
-By default, the bot allows **20 tools**, configured via the `CLAUDE_ALLOWED_TOOLS` environment variable. The list is enforced: a tool that is not on it is denied before it runs. The default includes names used by older Claude CLI versions (`Glob`, `Grep`, `LS`, `BashOutput`, `KillShell`, ...) so that it works across versions; a listed tool the CLI does not have is simply never called. Tool calls that touch the filesystem are validated before they run by the `can_use_tool` callback in [`src/claude/sdk_integration.py`](../src/claude/sdk_integration.py), which checks file paths and Bash commands against the `APPROVED_DIRECTORY`.
+By default, the bot allows **21 tools**, configured via the `CLAUDE_ALLOWED_TOOLS` environment variable. The list is enforced: a tool that is not on it is denied before it runs. The default includes names used by older Claude CLI versions (`Glob`, `Grep`, `LS`, `BashOutput`, `KillShell`, ...) so that it works across versions; a listed tool the CLI does not have is simply never called. Tool calls that touch the filesystem are validated before they run by the `can_use_tool` callback in [`src/claude/sdk_integration.py`](../src/claude/sdk_integration.py), which checks file paths and Bash commands against the `APPROVED_DIRECTORY`.
 
 When Claude uses a tool during a conversation, the tool name appears in real-time if verbose output is enabled (`/verbose 1` or `/verbose 2`). A tool call that fails a boundary check is denied before it executes, and Claude is told why.
 
@@ -54,6 +54,12 @@ When Claude uses a tool during a conversation, the tool name appears in real-tim
 | **TodoRead** | ☑️ | Read the current task list that Claude uses to track multi-step work. |
 | **TodoWrite** | ☑️ | Create or update a task list to plan and track progress on complex operations. |
 
+### User Interaction
+
+| Tool | Icon | Description |
+|------|------|-------------|
+| **AskUserQuestion** | ❓ | Ask the user one or more multiple-choice clarifying questions. In agentic mode each question is sent to Telegram as an inline keyboard, with an "Other…" button for a typed answer; the answers go back to Claude as the tool result. Unanswered questions (timeout, "Let Claude decide", or webhook and scheduled runs, which have nobody to ask) tell Claude to proceed on its own judgment. |
+
 ### Agent Orchestration
 
 | Tool | Icon | Description |
@@ -101,7 +107,7 @@ The default allowed tools list is defined in `src/config/settings.py` and can be
 
 ```bash
 # Allow only specific tools (comma-separated)
-CLAUDE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep,LS,Task,TaskOutput,TaskStop,BashOutput,KillShell,MultiEdit,NotebookRead,NotebookEdit,WebFetch,TodoRead,TodoWrite,WebSearch,Skill
+CLAUDE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep,LS,Task,TaskOutput,TaskStop,BashOutput,KillShell,MultiEdit,NotebookRead,NotebookEdit,WebFetch,TodoRead,TodoWrite,WebSearch,Skill,AskUserQuestion
 
 # Explicitly block specific tools (comma-separated, takes precedence over allowed)
 CLAUDE_DISALLOWED_TOOLS=Bash,Write
@@ -119,11 +125,11 @@ Things to know when trimming or extending the list:
   server in `MCP_CONFIG_PATH` is allowed. MCP servers from anywhere else (such as
   a project's `.mcp.json`) are denied unless listed, by tool name or as
   `mcp__<server>` for the whole server.
-- **Tools left out on purpose:** `AskUserQuestion`, `EnterPlanMode` and
-  `ExitPlanMode` need an interactive Claude Code UI that the bot does not have,
-  and newer CLI tools that schedule work, run commands in the background or spawn
-  agents (`Monitor`, `CronCreate`, `Workflow`, `SendMessage`, ...) are not in the
-  default list. Add one to the list to opt in.
+- **Plan mode:** `EnterPlanMode` and `ExitPlanMode` are always allowed and do not
+  need to be listed.
+- **Tools left out on purpose:** newer CLI tools that schedule work, run commands
+  in the background or spawn agents (`Monitor`, `CronCreate`, `Workflow`,
+  `SendMessage`, ...) are not in the default list. Add one to the list to opt in.
 - **New CLI tools** are denied until listed. If a CLI upgrade introduces a tool
   you want, add it to the list.
 - An empty `CLAUDE_ALLOWED_TOOLS` means no allowlist, not "allow nothing".

@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Claude's questions can be answered from Telegram** (roadmap 1.1): when Claude calls `AskUserQuestion` in agentic mode, each question is posted with one inline button per option (multi-select questions toggle checkmarks and finish with "Done"), and a plain message sent while a question is open answers it in your own words. The answers go back to Claude as the tool result, so it carries on with them instead of stalling or guessing. "Let Claude decide", the Stop button or `ASK_USER_QUESTION_TIMEOUT_SECONDS` (default 300) leave the questions unanswered, and Claude is told to proceed on its own judgment; webhook and scheduled runs, which have nobody to ask, get the same instruction. `AskUserQuestion` joins the default `CLAUDE_ALLOWED_TOOLS`; a custom list needs it added to use the feature
+
 ### Changed
+- **Waiting on the user no longer counts toward `CLAUDE_TIMEOUT_SECONDS`**: time a run spends waiting for an answer to one of Claude's questions, or for an Allow/Deny click on an interactive approval prompt, is excluded from the run timeout, so a prompt answered after a few minutes no longer kills the run that asked it
 - **`CLAUDE_ALLOWED_TOOLS` is now enforced** (#221): a tool left off the list used to fall through to `can_use_tool`, which allowed it. A `PreToolUse` hook now denies every unlisted tool, in the main conversation and in sub-agents, and the denial is shown in the blocked-calls footer. **This fails closed, including for tools a newer Claude Code CLI introduces**: if you set a custom `CLAUDE_ALLOWED_TOOLS`, or run a CLI newer than the one the SDK bundles, check that every tool you rely on is listed. Tools of MCP servers in `MCP_CONFIG_PATH` stay allowed while `ENABLE_MCP=true`, `Task` and `Agent` count as the same tool, and a scoped rule such as `Bash(git:*)` lists its base tool. `EnterPlanMode` and `ExitPlanMode` are never denied, so plan mode works without listing them. `DISABLE_TOOL_VALIDATION=true` turns the check off
 - **The default `CLAUDE_ALLOWED_TOOLS` gains `TaskStop`, `BashOutput` and `KillShell`**, so background shells keep working now that the list is enforced
 

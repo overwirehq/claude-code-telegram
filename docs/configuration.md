@@ -75,6 +75,23 @@ INTERACTIVE_TOOL_APPROVAL_TIMEOUT_SECONDS=60
 INTERACTIVE_TOOL_APPROVAL_TIMEOUT_ACTION=deny
 ```
 
+#### Answering Claude's Questions
+
+When Claude calls `AskUserQuestion` during an agentic-mode run, each question
+is posted to the chat with one button per option ("Done" finishes a
+multi-select question). Sending a plain message while a question is open
+answers it in your own words, which is what the "Other…" button asks for.
+"Let Claude decide", the Stop button or the timeout leave the questions
+unanswered and Claude proceeds on its own judgment. Webhook and scheduled
+runs have nobody to ask, so Claude is told to proceed without asking.
+Time spent waiting for an answer, or for an Allow/Deny click, does not count
+toward `CLAUDE_TIMEOUT_SECONDS`.
+
+```bash
+# Seconds to wait for an answer to one question (default: 300)
+ASK_USER_QUESTION_TIMEOUT_SECONDS=300
+```
+
 #### Claude Configuration
 
 ```bash
@@ -94,7 +111,7 @@ CLAUDE_MAX_COST_PER_USER=10.0
 CLAUDE_MAX_COST_PER_REQUEST=5.0
 
 # Allowed Claude tools (comma-separated list; see docs/tools.md for descriptions)
-CLAUDE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep,LS,Task,TaskOutput,TaskStop,BashOutput,KillShell,MultiEdit,NotebookRead,NotebookEdit,WebFetch,TodoRead,TodoWrite,WebSearch,Skill
+CLAUDE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep,LS,Task,TaskOutput,TaskStop,BashOutput,KillShell,MultiEdit,NotebookRead,NotebookEdit,WebFetch,TodoRead,TodoWrite,WebSearch,Skill,AskUserQuestion
 ```
 
 #### Rate Limiting

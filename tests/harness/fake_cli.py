@@ -198,6 +198,9 @@ class Decision:
     # no_prompt: nothing allowed it and there was no permission prompt tool.
     outcome: str
     message: Optional[str] = None
+    # The input the SDK's can_use_tool substituted (``updatedInput``), which
+    # the CLI runs the tool with -- e.g. AskUserQuestion's answers.
+    updated_input: Optional[Dict[str, Any]] = None
 
     @property
     def asked_sdk(self) -> bool:
@@ -569,7 +572,9 @@ class FakeCLITransport(SubprocessCLITransport):
             )
         answer = payload.get("response", {})
         if answer.get("behavior") == "allow":
-            return decision("allowed")
+            allowed = decision("allowed")
+            allowed.updated_input = answer.get("updatedInput")
+            return allowed
         return decision("denied", answer.get("message"))
 
     def _inside_cwd(self, tool_input: Dict[str, Any]) -> bool:
